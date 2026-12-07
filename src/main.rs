@@ -182,9 +182,11 @@ impl Cleaner {
             return;
         }
         let items = self.pending();
+        let roots = self.roots.clone();
+        let include_orphans = self.include_orphans;
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(clean::run(&items));
+            let _ = sender.send(clean::run_rechecked(&roots, include_orphans, items));
         });
         self.clean_rx = Some(receiver);
     }
@@ -463,13 +465,17 @@ fn draw(app: &mut Cleaner, ui: &mut Ui<'_>) {
     app.frames += 1;
     app.poll_scan();
     // 清理在后台进行。完成后提示结果，并重新扫描确认还剩什么。
-    if let Some(clean::Outcome { done, skipped, failures }) = app.poll_clean() {
+    if let Some(clean::Outcome { done, skipped, changed, failures }) = app.poll_clean() {
         let failed = failures.len();
+        let mut summary = format!("已删除 {done} 项，已不存在 {skipped} 项");
+        if changed > 0 {
+            summary.push_str(&format!("，复检后跳过 {changed} 项"));
+        }
         app.clean_failures = failures;
         if failed == 0 {
-            ui.toast(format!("已删除 {done} 项，已不存在 {skipped} 项")).success();
+            ui.toast(summary).success();
         } else {
-            ui.toast(format!("已删除 {done} 项，{failed} 项处理失败")).danger();
+            ui.toast(format!("{summary}，{failed} 项处理失败")).danger();
         }
         app.start_scan();
     }
@@ -721,7 +727,7 @@ fn overview(
                         ui.spinner().size(15);
                     });
                     let (text, note) = if cleaning {
-                        ("正在永久删除所选记录…", "完成后会重新扫描")
+                        ("正在复检并清理所选记录…", "完成后会重新扫描")
                     } else if ready {
                         ("正在重新扫描智能体目录…", "扫描完成后列表会自动更新")
                     } else {
@@ -879,7 +885,7 @@ fn overview(
             let confirmed = ui
                 .alert_dialog("confirm", "永久删除所选记录？")
                 .description(format_args!(
-                    "将永久删除 {pending} 项智能体记录，涉及约 {}。删除后无法恢复。",
+                    "将复检 {pending} 项所选记录（约 {}），并永久删除仍符合条件的记录。删除后无法恢复。",
                     fmt_size(size)
                 ))
                 .confirm("永久删除")
@@ -1247,7 +1253,7 @@ fn main() -> Result<(), cpui::Error> {
             println!("没有需要清理的记录。");
             return Ok(());
         }
-        let clean::Outcome { done, skipped, failures } = clean::run(&items);
+        let clean::Outcome { done, skipped, failures, .. } = clean::run(&items);
         println!("处理 {} 项：删除 {done} 项，已不存在 {skipped} 项，失败 {} 项。", items.len(), failures.len());
         for failure in &failures {
             println!("失败：{failure}");

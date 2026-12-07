@@ -1,6 +1,6 @@
 //! 按清单永久删除各智能体的残留记录。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -17,6 +17,8 @@ pub struct Outcome {
     pub done: usize,
     /// 清理前已经不存在的条数。
     pub skipped: usize,
+    /// 原扫描清单中复检时已不再匹配的项目数。
+    pub changed: usize,
     /// 失败的记录及原因。
     pub failures: Vec<String>,
 }
@@ -193,6 +195,69 @@ fn remove_empty_parents(path: &Path, stop: &Path) {
     }
 }
 
+/// 复检用户确认的清单，再处理仍匹配的项目。
+pub fn run_rechecked(
+    roots: &scan::Roots,
+    include_orphans: bool,
+    confirmed: Vec<scan::Item>,
+) -> Outcome {
+    let fresh = match scan::build(roots, include_orphans) {
+        Ok(plan) => plan,
+        Err(error) => {
+            return Outcome {
+                failures: vec![format!("清理前复检失败，未执行删除：{error}")],
+                ..Outcome::default()
+            };
+        }
+    };
+    let item_key = |item: &scan::Item| (item.group(), item.root.clone(), item.path.clone());
+    let mut by_path = HashMap::<_, Vec<_>>::new();
+    for item in fresh.items {
+        by_path.entry(item_key(&item)).or_default().push(item);
+    }
+
+    let total = confirmed.len();
+    let mut items = confirmed;
+    items.retain_mut(|item| {
+        let Some(candidates) = by_path.get(&item_key(item)) else {
+            return false;
+        };
+        let confirmed_ids: HashSet<_> = item.native_ids.iter().cloned().collect();
+        if !candidates.iter().any(|candidate| {
+            item.lines == candidate.lines
+                && confirmed_ids == candidate.native_ids.iter().cloned().collect()
+                && same_action(&item.action, &candidate.action)
+        }) {
+            return false;
+        }
+        // 扫描生成的删行条件可能包含当前文件里尚未匹配的会话 ID。
+        // 执行时只使用用户确认时在这项记录中实际匹配的 ID。
+        use scan::Action::*;
+        match &mut item.action {
+            JsonlLines { ids, .. } | SqliteRows { ids, .. } | Jetbox { ids } => {
+                ids.retain(|id| confirmed_ids.contains(id));
+            }
+            Delete => {}
+        }
+        true
+    });
+    let mut outcome = run(&items);
+    outcome.changed = total - items.len();
+    outcome
+}
+
+fn same_action(confirmed: &scan::Action, fresh: &scan::Action) -> bool {
+    use scan::Action::*;
+    match (confirmed, fresh) {
+        (Delete, Delete) | (Jetbox { .. }, Jetbox { .. }) => true,
+        (JsonlLines { key: a, .. }, JsonlLines { key: b, .. }) => a == b,
+        (SqliteRows { table: a, cols: a_cols, .. }, SqliteRows { table: b, cols: b_cols, .. }) => {
+            a == b && a_cols == b_cols
+        }
+        _ => false,
+    }
+}
+
 /// 按清单永久删除，并记录每项结果。
 pub fn run(items: &[scan::Item]) -> Outcome {
     let mut outcome = Outcome::default();
@@ -222,6 +287,79 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn recheck_preserves_changed_shared_file_and_ignores_new_items() {
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let root = dir.path().to_path_buf();
+        let roots = scan::Roots {
+            t3_db: root.join("statev2.sqlite"),
+            claude: root.join("claude"),
+            codex: root.join("codex"),
+            pi: root.join("pi"),
+            antigravity: root.join("antigravity"),
+            antigravity_user: root.join("gemini"),
+        };
+        let db = Connection::open(&roots.t3_db).unwrap();
+        db.execute_batch(
+            r#"create table orchestration_v2_projection_threads (thread_id, deleted_at, payload_json);
+               create table orchestration_v2_projection_provider_threads (thread_id, provider, driver, status, payload_json);
+               insert into orchestration_v2_projection_threads values
+                   ('a', 'deleted', '{}'), ('b', 'deleted', '{}');
+               insert into orchestration_v2_projection_provider_threads values
+                   ('a', 'claudeAgent', null, 'idle', '{"nativeThreadRef":{"nativeId":"a"}}'),
+                   ('b', 'claudeAgent', null, 'idle', '{"nativeThreadRef":{"nativeId":"b"}}');"#,
+        ).unwrap();
+        let env = roots.claude.join("session-env");
+        fs::create_dir_all(env.join("a")).unwrap();
+        fs::create_dir_all(env.join("b")).unwrap();
+        let history = roots.claude.join("history.jsonl");
+        let records = "{\"sessionId\":\"a\"}\n{\"sessionId\":\"b\"}\n";
+        fs::write(&history, records).unwrap();
+        let confirmed = scan::build(&roots, true).unwrap().items;
+
+        db.execute_batch("update orchestration_v2_projection_provider_threads set status = 'active' where thread_id = 'a';")
+            .unwrap();
+        let new_item = roots.claude.join("file-history/b");
+        fs::create_dir_all(&new_item).unwrap();
+
+        let outcome = run_rechecked(&roots, true, confirmed);
+        assert_eq!((outcome.done, outcome.changed), (1, 2));
+        assert!(outcome.failures.is_empty());
+        assert!(env.join("a").exists());
+        assert!(!env.join("b").exists());
+        assert!(new_item.exists());
+        assert_eq!(fs::read_to_string(history).unwrap(), records);
+    }
+
+    #[test]
+    fn recheck_failure_stops_deletion() {
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let root = dir.path().to_path_buf();
+        let roots = scan::Roots {
+            t3_db: root.join("missing.sqlite"),
+            claude: root.clone(),
+            codex: root.clone(),
+            pi: root.clone(),
+            antigravity: root.clone(),
+            antigravity_user: root.clone(),
+        };
+        let path = root.join("session.jsonl");
+        fs::write(&path, "{}").unwrap();
+        let outcome = run_rechecked(&roots, true, vec![scan::Item {
+            agent: scan::Agent::Claude,
+            kind: "会话文件",
+            path: path.clone(),
+            root,
+            action: scan::Action::Delete,
+            native_ids: vec!["session".to_owned()],
+            size: 2,
+            lines: 0,
+        }]);
+        assert_eq!(outcome.done, 0);
+        assert!(outcome.failures[0].contains("复检失败"));
+        assert!(path.exists());
     }
 
     #[test]
