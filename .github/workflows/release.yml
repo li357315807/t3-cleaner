@@ -43,9 +43,7 @@ jobs:
       - name: Build installer
         shell: bash
         run: |
-          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" \
-            "/DAppVersion=${{ steps.version.outputs.version }}" \
-            installer/windows-x64.iss
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DAppVersion=${{ steps.version.outputs.version }}" installer/windows-x64.iss
 
       - name: Pack portable archive
         shell: bash
