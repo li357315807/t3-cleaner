@@ -1,57 +1,65 @@
 # T3 Cleaner
 
-在 [T3 Code](https://github.com) 里删除会话后，各智能体那边往往还留着这个会话的记录：会话中切换过的其他智能体、以及子智能体的记录都算。T3 Cleaner 把这些残留找出来列成清单，确认后一次清理。
+T3 Cleaner 清理已在 T3 Code 中删除的会话留下的本地记录，覆盖 Claude、Codex、Pi 和 Antigravity。扫描会追踪同一会话中使用过的智能体及其子会话，并列出待清理的记录供你确认。
 
-**T3 自己的数据库只读不写。** 清理只作用于各智能体的数据目录。
+**T3 Code 的会话数据库以只读方式打开。清理范围限于各智能体的数据目录，删除后无法通过回收站恢复。**
 
-## 它清理什么
+## 下载与使用
 
-对照 T3 的会话数据库（`~/.t3/userdata/statev2.sqlite`），找出其中已删除会话在以下位置留下的记录：
+Windows x64 提供安装版（`*-setup.exe`）和免安装版（`*.zip`）。运行安装程序，或解压 ZIP 后双击 `t3-cleaner.exe`。 [下载 Windows x64 版本](https://github.com/li357315807/t3-cleaner/releases)
 
-| 智能体 | 数据目录 | 清理内容 |
+1. 打开 T3 Cleaner，等初次扫描完成。
+2. 在左侧选择智能体，按智能体或记录类型分组查看，展开分组核对明细。取消勾选可排除整个分组。左侧筛选也会限定清理范围。
+3. 确认待删除的记录后执行清理。按 `F5` 可重新扫描。
+
+## 清理范围
+
+程序以 `~/.t3/userdata/statev2.sqlite` 为依据查找已删除会话的残留。默认也会纳入父会话已删除、自身仍保留的子会话，可在设置中关闭。仍在运行或仍被未删除会话引用的记录会跳过，并在扫描结果中注明。
+
+| 智能体 | 默认数据目录 | 清理内容 |
 | --- | --- | --- |
-| Claude | `~/.claude` | 会话与子智能体转录，以及 `session-env`、`file-history`、`tasks` 目录 |
+| Claude | `~/.claude` | 会话与子智能体转录，以及对应的 `session-env`、`file-history`、`tasks` 目录 |
 | Codex | `~/.codex` | `sessions` 与 `archived_sessions` 中的会话记录 |
 | Pi | `~/.pi/agent` | 会话文件 |
-| Antigravity | `~/.t3/userdata/providers/antigravity`（T3 托管）和 `~/.gemini`（CLI 默认目录，含 `antigravity-acp` 与 `antigravity-cli`） | 会话记录库、会话标注、brain 工件、jetbox 摘要记录 |
+| Antigravity | `~/.t3/userdata/providers/antigravity`（T3 托管）、`~/.gemini`（CLI，含 `antigravity-acp` 和 `antigravity-cli`） | 会话记录库、会话标注、brain 工件和 jetbox 摘要记录 |
 
-默认还会计入「父会话已在 T3 中删除、自身尚未删除」的子会话。仍被未删除会话引用、或仍在运行的会话会被跳过并在清单里注明。
+独立的会话文件或目录会整体删除。共享的 JSONL 文件和 SQLite 表按会话 ID 删除对应行。无法解析的内容会保留。
 
-清理动作分三种：整份删除文件或目录、按会话 ID 删掉 jsonl 里的对应行、按会话 ID 删掉 sqlite 表里的对应行。解析不了的内容会原样保留，不会被误删。
+## 命令行
 
-## 用法
+在 `t3-cleaner.exe` 所在目录打开 PowerShell，先查看清单，再按需执行清理。
 
-直接运行打开窗口。左侧按智能体筛选，可以按智能体或记录类型分组查看明细，确认后再清理。扫描和清理都在后台进行，不卡住界面。按 `F5` 重新扫描。
-
-命令行：
-
-```text
-t3-cleaner --list                 只列出待清理的记录，不做改动
-t3-cleaner --clean --yes          永久删除（必须同时加 --yes）
-t3-cleaner --no-orphans           不计入父会话已删除、自身未删除的子会话
-t3-cleaner --snapshot <目录>      不开窗口，把界面渲染成浅色/深色图片
+```powershell
+.\t3-cleaner.exe --list
+.\t3-cleaner.exe --clean --yes
 ```
 
-也可以指定数据位置：`--t3-db`、`--claude-dir`、`--codex-dir`、`--pi-dir`、`--antigravity-dir`、`--antigravity-user-dir`。
+`--clean` 会重新扫描并永久删除本次扫描匹配的记录，必须同时传入 `--yes`。如需排除父会话已删除、自身仍保留的子会话，请在两条命令中都加上 `--no-orphans`。
 
-`--clean` 不带 `--yes` 会拒绝执行并退出，建议先用 `--list` 看清楚范围。删除是永久的，没有回收站。
+| 参数 | 用途 |
+| --- | --- |
+| `--list` | 只列出待清理的记录 |
+| `--clean --yes` | 执行永久清理 |
+| `--no-orphans` | 排除父会话已删除、自身仍保留的子会话 |
+| `--t3-db <文件>` | 指定 T3 Code 的会话数据库 |
+| `--claude-dir <目录>`、`--codex-dir <目录>`、`--pi-dir <目录>` | 指定对应智能体的数据目录 |
+| `--antigravity-dir <目录>` | 指定 T3 托管的 Antigravity 数据目录 |
+| `--antigravity-user-dir <目录>` | 指定 Antigravity CLI 的数据目录 |
+| `--snapshot <目录>` | 无窗口生成浅色和深色界面截图 |
+| `--help` | 显示用法 |
 
-## 构建
+## 从源码构建
 
-需要 Rust 1.89 及以上（edition 2024）。
+需要 Rust 1.89 或更高版本（edition 2024）。SQLite 随程序构建，无需安装系统 SQLite。 [界面库 cpui](https://crates.io/crates/cpui)
 
-```bash
+```sh
 cargo build --release
 ```
 
-Windows 上会通过 `build.rs` 把 `assets/t3-cleaner.ico` 嵌入可执行文件。安装包用 Inno Setup 编译 `installer/windows-x64.iss`，产物输出到 `dist/`。
+Windows 构建产物位于 `target/release/t3-cleaner.exe`，构建脚本会嵌入应用图标。生成安装包时，用 Inno Setup 6 编译 [windows-x64.iss](installer/windows-x64.iss)，输出位于 `dist/`。
 
-推送 `v*` 标签会触发 GitHub Actions 的 Release 工作流，只构建 Windows x64，发布安装包和免安装压缩包（内含 `t3-cleaner.exe` 与许可证文件，解压即可运行）。在 Actions 页手动运行时只上传构建产物，不发布 Release。
-
-界面基于 [cpui](https://crates.io/crates/cpui)，sqlite 使用 rusqlite 的 bundled 构建，不依赖系统 sqlite。
+推送 `v*` 标签会触发 Windows x64 Release 工作流，发布安装包和免安装 ZIP。手动运行该工作流只上传构建产物。 [Release 工作流](.github/workflows/release.yml)
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。
-
-图标另有出处：Tabler Icons（MIT，见 `assets/LICENSE-Tabler.txt`），智能体图标来自 Simple Icons 与 LobeHub lobe-icons（见 `assets/LICENSE-agent-icons.txt`），各商标归其所有者。
+项目采用 MIT 许可。 [LICENSE](LICENSE)
