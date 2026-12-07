@@ -46,6 +46,8 @@ cargo build --release
 
 Windows 上会通过 `build.rs` 把 `assets/t3-cleaner.ico` 嵌入可执行文件。安装包用 Inno Setup 编译 `installer/windows-x64.iss`，产物输出到 `dist/`。
 
+推送 `v*` 标签会触发 GitHub Actions，只构建 Windows x64 并发布安装包；也可以在 Actions 页手动运行「打包 Windows x64」，手动运行只产出构建产物、不发布。
+
 界面基于 [cpui](https://crates.io/crates/cpui)，sqlite 使用 rusqlite 的 bundled 构建，不依赖系统 sqlite。
 
 ## 许可
