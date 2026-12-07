@@ -40,20 +40,23 @@ jobs:
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 
+      # 用 pwsh 调用。Git Bash 会把 /DAppVersion=… 当成路径改写，ISCC 会把它当成第二个脚本文件。
       - name: Build installer
-        shell: bash
+        shell: pwsh
         run: |
-          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DAppVersion=${{ steps.version.outputs.version }}" installer/windows-x64.iss
+          & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' "/DAppVersion=${{ steps.version.outputs.version }}" installer/windows-x64.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Pack portable archive
-        shell: bash
+        shell: pwsh
         run: |
-          version="${{ steps.version.outputs.version }}"
-          stage=$(mktemp -d)
-          cp target/x86_64-pc-windows-gnu/release/t3-cleaner.exe "$stage"
-          cp LICENSE assets/LICENSE-Tabler.txt assets/LICENSE-agent-icons.txt "$stage"
-          mkdir -p dist
-          tar -a -c -f "dist/t3-cleaner-${version}-windows-x64.zip" -C "$stage" .
+          $version = "${{ steps.version.outputs.version }}"
+          $stage = Join-Path $env:RUNNER_TEMP "t3-cleaner-portable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\x86_64-pc-windows-gnu\release\t3-cleaner.exe $stage
+          Copy-Item LICENSE, assets\LICENSE-Tabler.txt, assets\LICENSE-agent-icons.txt $stage
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\t3-cleaner-$version-windows-x64.zip" -Force
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
