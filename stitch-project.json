@@ -1,0 +1,28 @@
+{
+  "projectId": "15164584445782418445",
+  "designSystem": "assets/86f68e8bada446b78431c5ba93381f5c",
+  "deviceType": "DESKTOP",
+  "modelId": "GEMINI_3_8_FLASH",
+  "out": "stitch_out",
+  "style": "设计一个 Windows 桌面实用工具的高保真界面，简体中文，所有文案必须是真实、自然的中文，禁止英文占位符、Lorem ipsum、乱码或被截断的文字。\n\n视觉方向：精密、克制、值得信任的开发者工具，像 Linear 和 Things 一样干净，但有自己的性格。浅色主题：窗口底色 #F5F6F8，左侧栏 #FAFBFC，卡片 #FFFFFF，分隔线 #E5E8EE，正文 #16181D，次要文字 #6B7280，弱化文字 #98A2B3。强调色墨绿 #0E9F6E，选中底色 #E8F6F0，危险色 #D64545。圆角：卡片 12px，按钮 8px，标签 999px。字体：中文用 Noto Sans SC，数字、路径、文件名用 JetBrains Mono 等宽字体。图标为 1.6px 线性图标，风格统一。\n\n尺寸与外壳：桌面应用窗口 1180×820，画面就是应用本身，不要浏览器地址栏、不要手机外壳、不要设备模型。所有内容对齐 8px 网格，间距充足，任何中文都不能重叠、挤压或截断，列表行之间用 1px 分隔线。",
+  "title": "T3 Code 会话清理 · 桌面端",
+  "subtitle": "把 T3 Code 里已删除会话在各智能体侧留下的记录找出来，确认后一次清理干净。",
+  "accent": "#0E9F6E",
+  "roles": {},
+  "screens": [
+    {
+      "key": "s1",
+      "slug": "s1_main",
+      "title": "主界面",
+      "role": "浅色",
+      "prompt": "prompts/s1.txt"
+    },
+    {
+      "key": "s2",
+      "slug": "s2_confirm",
+      "title": "清理确认弹窗",
+      "role": "浅色",
+      "prompt": "prompts/s2.txt"
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+[package]
+name = "t3-cleaner"
+version = "0.1.5"
+edition = "2024"
+rust-version = "1.89"
+description = "T3 Code 会话清理：删除已在 T3 中删除的会话在各智能体侧残留的记录"
+license = "MIT"
+
+[dependencies]
+cpui = { version = "0.1.3", features = ["png"] }
+serde_json = "1"
+png = "0.18"
+rusqlite = { version = "0.43", features = ["bundled"] }
+tempfile = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+# 无边框窗口的最小化、最大化按钮（见 src/window.rs）。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package.cpui-render]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

@@ -1,0 +1,5 @@
+/target/
+/dist/
+
+# Stitch 出图的中间产物：生成日志、原始响应和预览页
+/stitch_out/
