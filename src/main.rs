@@ -1031,7 +1031,8 @@ fn draw_settings(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, accent: Colo
                     ("Claude", app.roots.claude.clone()),
                     ("Codex", app.roots.codex.clone()),
                     ("Pi", app.roots.pi.clone()),
-                    ("Antigravity", app.roots.antigravity.clone()),
+                    ("Antigravity（T3 托管）", app.roots.antigravity.clone()),
+                    ("Antigravity（用户目录）", app.roots.antigravity_user.clone()),
                 ];
                 for (label, path) in roots {
                     ui.separator();
@@ -1153,7 +1154,8 @@ fn usage() -> String {
      --no-orphans          不包含父会话已删除、自身未删除的子会话\n\
      --snapshot <目录>     不开窗口，把界面渲染成图片\n\
      --t3-db <文件>        指定 T3 数据库\n\
-     --claude-dir、--codex-dir、--pi-dir、--antigravity-dir <目录>   指定各智能体的数据目录"
+     --claude-dir、--codex-dir、--pi-dir、--antigravity-dir <目录>   指定各智能体的数据目录\n\
+     --antigravity-user-dir <目录>   指定未托管时 Antigravity CLI 的数据目录（默认 ~/.gemini）"
         .to_string()
 }
 
@@ -1176,6 +1178,7 @@ fn parse(args: &[String]) -> Result<(Args, scan::Roots), String> {
             "--codex-dir" => path = Some("--codex-dir"),
             "--pi-dir" => path = Some("--pi-dir"),
             "--antigravity-dir" => path = Some("--antigravity-dir"),
+            "--antigravity-user-dir" => path = Some("--antigravity-user-dir"),
             "--help" | "-h" => return Err(String::new()),
             other => return Err(format!("无法识别的参数：{other}")),
         }
@@ -1189,6 +1192,7 @@ fn parse(args: &[String]) -> Result<(Args, scan::Roots), String> {
                 "--codex-dir" => roots.codex = value,
                 "--pi-dir" => roots.pi = value,
                 "--antigravity-dir" => roots.antigravity = value,
+                "--antigravity-user-dir" => roots.antigravity_user = value,
                 _ => unreachable!(),
             }
             i += 1;
@@ -1304,6 +1308,7 @@ mod tests {
             codex: dir.path().join("codex"),
             pi: dir.path().join("pi"),
             antigravity: dir.path().join("antigravity"),
+            antigravity_user: dir.path().join("gemini"),
         };
         let db = rusqlite::Connection::open(&roots.t3_db).unwrap();
         db.execute_batch(
@@ -1379,6 +1384,7 @@ mod tests {
             codex: dir.path().join("codex"),
             pi: dir.path().join("pi"),
             antigravity: dir.path().join("antigravity"),
+            antigravity_user: dir.path().join("gemini"),
         };
         let pi_session = roots.pi.join("sessions").join("session-c.jsonl");
         let db = rusqlite::Connection::open(&roots.t3_db).unwrap();
@@ -1450,7 +1456,7 @@ mod tests {
         ).unwrap();
         drop(summaries);
 
-        let app = Cleaner::new(roots, true);
+        let app = Cleaner::new(roots.clone(), true);
         let sessions = session_preview(app.plan.as_ref().unwrap(), &app.pending());
         let titles: Vec<_> = sessions.iter().map(|session| (session.agent, session.title.as_str())).collect();
         assert_eq!(
@@ -1462,5 +1468,36 @@ mod tests {
                 (Agent::Antigravity, "原生 Antigravity 标题"),
             ]
         );
+
+        // 未托管时 CLI 把数据直接放在用户目录下，ACP 模式是 antigravity-acp，命令行模式是 antigravity-cli。
+        std::fs::remove_dir_all(&roots.antigravity).unwrap();
+        let user_base = roots.antigravity_user.join("antigravity-cli");
+        std::fs::create_dir_all(user_base.join("conversations")).unwrap();
+        std::fs::write(user_base.join("conversations").join("session-d.db"), "").unwrap();
+        let user_summaries = rusqlite::Connection::open(user_base.join("conversation_summaries.db")).unwrap();
+        user_summaries.execute_batch(
+            "CREATE TABLE conversation_summaries\
+             (conversation_id TEXT, parent_conversation_id TEXT, title TEXT, preview TEXT);\
+             INSERT INTO conversation_summaries VALUES\
+             ('session-d', '', '用户目录里的标题', '');",
+        ).unwrap();
+        drop(user_summaries);
+
+        let app = Cleaner::new(roots.clone(), true);
+        let pending = app.pending();
+        let antigravity: Vec<_> = pending.iter().filter(|item| item.agent == Agent::Antigravity).collect();
+        assert_eq!(antigravity.len(), 2);
+        assert!(antigravity.iter().all(|item| item.root == roots.antigravity_user));
+        let title = session_preview(app.plan.as_ref().unwrap(), &app.pending())
+            .into_iter()
+            .find(|session| session.agent == Agent::Antigravity)
+            .unwrap();
+        assert_eq!(title.title, "用户目录里的标题");
+
+        // 两个根指向同一处时，同一份数据只列一次。
+        let mut doubled = roots.clone();
+        doubled.antigravity = roots.antigravity_user.clone();
+        let app = Cleaner::new(doubled, true);
+        assert_eq!(app.pending().iter().filter(|item| item.agent == Agent::Antigravity).count(), 2);
     }
 }

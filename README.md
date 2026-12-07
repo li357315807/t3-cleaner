@@ -13,7 +13,7 @@
 | Claude | `~/.claude` | 会话与子智能体转录，以及 `session-env`、`file-history`、`tasks` 目录 |
 | Codex | `~/.codex` | `sessions` 与 `archived_sessions` 中的会话记录 |
 | Pi | `~/.pi/agent` | 会话文件 |
-| Antigravity | `~/.t3/userdata/providers/antigravity` | 会话记录库、会话标注、jetbox 摘要记录 |
+| Antigravity | `~/.t3/userdata/providers/antigravity`（T3 托管）和 `~/.gemini`（CLI 默认目录，含 `antigravity-acp` 与 `antigravity-cli`） | 会话记录库、会话标注、brain 工件、jetbox 摘要记录 |
 
 默认还会计入「父会话已在 T3 中删除、自身尚未删除」的子会话。仍被未删除会话引用、或仍在运行的会话会被跳过并在清单里注明。
 
@@ -32,7 +32,7 @@ t3-cleaner --no-orphans           不计入父会话已删除、自身未删除�
 t3-cleaner --snapshot <目录>      不开窗口，把界面渲染成浅色/深色图片
 ```
 
-也可以指定数据位置：`--t3-db`、`--claude-dir`、`--codex-dir`、`--pi-dir`、`--antigravity-dir`。
+也可以指定数据位置：`--t3-db`、`--claude-dir`、`--codex-dir`、`--pi-dir`、`--antigravity-dir`、`--antigravity-user-dir`。
 
 `--clean` 不带 `--yes` 会拒绝执行并退出，建议先用 `--list` 看清楚范围。删除是永久的，没有回收站。
 

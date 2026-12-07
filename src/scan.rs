@@ -84,7 +84,10 @@ pub struct Roots {
     pub claude: PathBuf,
     pub codex: PathBuf,
     pub pi: PathBuf,
+    /// T3 托管的 Antigravity 数据目录。
     pub antigravity: PathBuf,
+    /// 未托管时 Antigravity CLI 自己的数据目录，即 `~/.gemini`。
+    pub antigravity_user: PathBuf,
 }
 
 impl Roots {
@@ -97,6 +100,7 @@ impl Roots {
             codex: home.join(".codex"),
             pi: home.join(".pi").join("agent"),
             antigravity: home.join(".t3").join("userdata").join("providers").join("antigravity"),
+            antigravity_user: home.join(".gemini"),
         })
     }
 }
@@ -409,7 +413,7 @@ pub fn build(roots: &Roots, include_orphans: bool) -> Result<Plan, String> {
     }
     if let Some(map) = ids.get_mut(&Agent::Antigravity) {
         scan_antigravity(
-            &roots.antigravity,
+            &[&roots.antigravity, &roots.antigravity_user],
             map,
             native_titles.entry(Agent::Antigravity).or_default(),
             &protected,
@@ -738,15 +742,39 @@ fn scan_pi(root: &Path, ids: &IdMap, titles: &mut BTreeMap<String, String>, item
 
 // ---------- Antigravity ----------
 
-/// T3 为 Antigravity 准备的数据目录下，每个子目录是一个实例。
-fn antigravity_instances(root: &Path) -> Vec<PathBuf> {
-    entries(root).into_iter().filter(|p| p.join("antigravity-acp").is_dir()).collect()
+const ANTIGRAVITY_APP_DIRS: [&str; 2] = ["antigravity-acp", "antigravity-cli"];
+
+/// 一个数据根下的 Antigravity 应用目录。
+///
+/// T3 托管时是 `<根>/<实例>/antigravity-acp`。CLI 自己放数据时，根就是 `~/.gemini`，
+/// 应用目录直接在根下，ACP 模式为 `antigravity-acp`，命令行模式为 `antigravity-cli`。
+fn antigravity_bases(root: &Path) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if root.file_name().is_some_and(|name| ANTIGRAVITY_APP_DIRS.contains(&name.to_str().unwrap_or("")))
+        && root.is_dir()
+    {
+        bases.push(root.to_path_buf());
+        return bases;
+    }
+    let mut consider = |dir: &Path| {
+        for name in ANTIGRAVITY_APP_DIRS {
+            let base = dir.join(name);
+            if base.is_dir() {
+                bases.push(base);
+            }
+        }
+    };
+    consider(root);
+    for child in entries(root) {
+        consider(&child);
+    }
+    bases
 }
 
-/// 从各实例的 conversation_summaries.db 读出 {父会话: [子会话]}。
-fn antigravity_children(instances: &[PathBuf]) -> HashMap<String, Vec<String>> {
+/// 从各应用目录的 conversation_summaries.db 读出 {父会话: [子会话]}。
+fn antigravity_children(bases: &[PathBuf]) -> HashMap<String, Vec<String>> {
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
-    for db in instances.iter().map(|i| i.join("antigravity-acp").join("conversation_summaries.db")) {
+    for db in bases.iter().map(|base| base.join("conversation_summaries.db")) {
         let Ok(con) = open_immutable(&db) else { continue };
         if let Ok(rows) = pairs(&con, "select conversation_id, parent_conversation_id from conversation_summaries where parent_conversation_id != ''") {
             for (child, parent) in rows {
@@ -786,15 +814,26 @@ fn antigravity_titles(con: &Connection, ids: &[String], titles: &mut BTreeMap<St
 }
 
 fn scan_antigravity(
-    root: &Path,
+    roots: &[&Path],
     ids: &mut IdMap,
     titles: &mut BTreeMap<String, String>,
     protected: &HashSet<String>,
     items: &mut Vec<Item>,
     notes: &mut Vec<String>,
 ) {
-    let instances = antigravity_instances(root);
-    let children = antigravity_children(&instances);
+    let mut seen = HashSet::new();
+    let grouped: Vec<(&Path, Vec<PathBuf>)> = roots
+        .iter()
+        .map(|root| {
+            let bases = antigravity_bases(root)
+                .into_iter()
+                .filter(|base| seen.insert(base.clone()))
+                .collect();
+            (*root, bases)
+        })
+        .collect();
+    let bases: Vec<PathBuf> = grouped.iter().flat_map(|(_, bases)| bases.clone()).collect();
+    let children = antigravity_children(&bases);
     let mut frontier: Vec<String> = ids.keys().cloned().collect();
     while let Some(parent) = frontier.pop() {
         for child in children.get(&parent).into_iter().flatten() {
@@ -806,68 +845,69 @@ fn scan_antigravity(
     }
 
     let all: Vec<String> = ids.keys().cloned().collect();
-    for inst in &instances {
-        let base = inst.join("antigravity-acp");
-        for id in &all {
-            let brain = base.join("brain").join(id);
-            if brain.is_dir() {
-                items.push(Item::deleted(Agent::Antigravity, "brain 工件目录", brain, root, vec![id.clone()]));
-            }
-            for suffix in [".db", ".db-wal", ".db-shm"] {
-                let path = base.join("conversations").join(format!("{id}{suffix}"));
+    for (root, bases) in &grouped {
+        for base in bases {
+            for id in &all {
+                let brain = base.join("brain").join(id);
+                if brain.is_dir() {
+                    items.push(Item::deleted(Agent::Antigravity, "brain 工件目录", brain, root, vec![id.clone()]));
+                }
+                for suffix in [".db", ".db-wal", ".db-shm"] {
+                    let path = base.join("conversations").join(format!("{id}{suffix}"));
+                    if path.is_file() {
+                        items.push(Item::deleted(Agent::Antigravity, "会话记录库", path, root, vec![id.clone()]));
+                    }
+                }
+                let path = base.join("annotations").join(format!("{id}.pbtxt"));
                 if path.is_file() {
-                    items.push(Item::deleted(Agent::Antigravity, "会话记录库", path, root, vec![id.clone()]));
+                    items.push(Item::deleted(Agent::Antigravity, "会话标注", path, root, vec![id.clone()]));
                 }
             }
-            let path = base.join("annotations").join(format!("{id}.pbtxt"));
-            if path.is_file() {
-                items.push(Item::deleted(Agent::Antigravity, "会话标注", path, root, vec![id.clone()]));
-            }
-        }
 
-        let db = base.join("conversation_summaries.db");
-        if db.is_file() && !all.is_empty() {
-            match open_immutable(&db) {
-                Ok(con) => {
-                    antigravity_titles(&con, &all, titles);
-                    match matching_rows(&con, "conversation_summaries", &["conversation_id".to_owned()], &all) {
-                        Ok(matches) if matches.lines > 0 => {
-                            let action = Action::SqliteRows {
-                                table: "conversation_summaries".to_owned(),
-                                cols: vec!["conversation_id".to_owned()],
-                                ids: all.clone(),
-                            };
-                            items.push(Item::counted(Agent::Antigravity, "sqlite 行", db, root, action, matches));
+            let db = base.join("conversation_summaries.db");
+            if db.is_file() && !all.is_empty() {
+                match open_immutable(&db) {
+                    Ok(con) => {
+                        antigravity_titles(&con, &all, titles);
+                        match matching_rows(&con, "conversation_summaries", &["conversation_id".to_owned()], &all) {
+                            Ok(matches) if matches.lines > 0 => {
+                                let action = Action::SqliteRows {
+                                    table: "conversation_summaries".to_owned(),
+                                    cols: vec!["conversation_id".to_owned()],
+                                    ids: all.clone(),
+                                };
+                                items.push(Item::counted(Agent::Antigravity, "sqlite 行", db, root, action, matches));
+                            }
+                            Ok(_) => {}
+                            Err(e) => notes.push(format!("无法读取 {}：{e}", db.display())),
                         }
-                        Ok(_) => {}
-                        Err(e) => notes.push(format!("无法读取 {}：{e}", db.display())),
                     }
+                    Err(e) => notes.push(format!("无法读取 {}：{e}", db.display())),
                 }
-                Err(e) => notes.push(format!("无法读取 {}：{e}", db.display())),
             }
-        }
 
-        let pb_file = base.join("jetbox_summaries_proto.pb");
-        if pb_file.is_file() && !all.is_empty() {
-            match fs::read(&pb_file).ok().as_deref().and_then(pb::records) {
-                Some(records) => {
-                    let mut matches = Matches::default();
-                    for (_, id) in records.into_iter().filter(|(_, id)| ids.contains_key(id)) {
-                        matches.lines += 1;
-                        matches.ids.insert(id);
+            let pb_file = base.join("jetbox_summaries_proto.pb");
+            if pb_file.is_file() && !all.is_empty() {
+                match fs::read(&pb_file).ok().as_deref().and_then(pb::records) {
+                    Some(records) => {
+                        let mut matches = Matches::default();
+                        for (_, id) in records.into_iter().filter(|(_, id)| ids.contains_key(id)) {
+                            matches.lines += 1;
+                            matches.ids.insert(id);
+                        }
+                        if matches.lines > 0 {
+                            items.push(Item::counted(
+                                Agent::Antigravity,
+                                "jetbox 摘要记录",
+                                pb_file,
+                                root,
+                                Action::Jetbox { ids: all.clone() },
+                                matches,
+                            ));
+                        }
                     }
-                    if matches.lines > 0 {
-                        items.push(Item::counted(
-                            Agent::Antigravity,
-                            "jetbox 摘要记录",
-                            pb_file,
-                            root,
-                            Action::Jetbox { ids: all.clone() },
-                            matches,
-                        ));
-                    }
+                    None => notes.push(format!("{} 的结构与预期不符，未处理", pb_file.display())),
                 }
-                None => notes.push(format!("{} 的结构与预期不符，未处理", pb_file.display())),
             }
         }
     }
