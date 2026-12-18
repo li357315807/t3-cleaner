@@ -1,6 +1,6 @@
 [package]
 name = "t3-cleaner"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.89"
 description = "T3 Code 会话清理：删除已在 T3 中删除的会话在各智能体侧残留的记录"
