@@ -28,16 +28,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable-x86_64-pc-windows-gnu
+          components: clippy
 
       - name: Install MinGW
         uses: egor-tensin/setup-mingw@v3
         with:
           platform: x64
 
-      - name: Check
-        run: |
-          cargo test --target x86_64-pc-windows-gnu
-          cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      - name: Test
+        run: cargo test --target x86_64-pc-windows-gnu
+
+      - name: Clippy
+        run: cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 
       - name: Build
         run: cargo build --release --target x86_64-pc-windows-gnu
