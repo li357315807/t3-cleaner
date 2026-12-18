@@ -228,8 +228,57 @@ pub fn path_size(path: &Path) -> u64 {
         return fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     }
     let mut total = 0;
-    walk(path, u32::MAX, &mut |f| total += fs::metadata(f).map(|m| m.len()).unwrap_or(0));
+    walk_unsorted(path, &mut |f| total += fs::metadata(f).map(|m| m.len()).unwrap_or(0));
     total
+}
+
+fn walk_unsorted(dir: &Path, visit: &mut impl FnMut(&Path)) {
+    let Ok(list) = fs::read_dir(dir) else { return };
+    for entry in list.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_unsorted(&path, visit);
+        } else {
+            visit(&path);
+        }
+    }
+}
+
+/// 把本地路径编码成 SQLite 可识别的 URI（只保留安全字符，其余字节做百分比编码）。
+fn sqlite_file_uri(path: &Path, query: &str) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    let normalized = if cfg!(windows) {
+        stripped.replace('\\', "/")
+    } else {
+        stripped
+    };
+    let mut encoded = String::with_capacity(normalized.len() + 16 + query.len());
+    encoded.push_str("file:");
+    for byte in normalized.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                encoded.push('%');
+                encoded.push(HEX[(byte >> 4) as usize] as char);
+                encoded.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+        }
+    }
+    if !query.is_empty() {
+        encoded.push('?');
+        encoded.push_str(query);
+    }
+    encoded
 }
 
 /// 只读打开智能体的数据库，并且不在它旁边创建任何文件。
@@ -238,7 +287,7 @@ pub fn path_size(path: &Path) -> u64 {
 /// 于是它只读取数据库文件本身。代价是还在预写日志里、尚未合并进数据库文件的内容不会被看到，
 /// 因此智能体运行期间扫描出的记录可能偏少，而不会偏多。
 pub(crate) fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
-    let uri = format!("file:{}?immutable=1", path.display());
+    let uri = sqlite_file_uri(path, "immutable=1");
     Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
 }
 
@@ -259,6 +308,10 @@ pub(crate) fn open_readable(path: &Path) -> rusqlite::Result<Connection> {
     }
 }
 
+pub(crate) fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 fn table_names(con: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut stmt = con.prepare("select name from sqlite_master where type='table'")?;
     let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -266,7 +319,7 @@ fn table_names(con: &Connection) -> rusqlite::Result<Vec<String>> {
 }
 
 fn column_names(con: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = con.prepare(&format!("pragma table_info(\"{table}\")"))?;
+    let mut stmt = con.prepare(&format!("pragma table_info({})", quote_ident(table)))?;
     let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
     names.collect()
 }
@@ -275,32 +328,40 @@ fn column_names(con: &Connection, table: &str) -> rusqlite::Result<Vec<String>> 
 fn ref_columns(con: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
     Ok(column_names(con, table)?
         .into_iter()
-        .filter(|c| c.to_ascii_lowercase().contains("thread") || c.to_ascii_lowercase().contains("session") || c == "id")
+        .filter(|c| {
+            let lower = c.to_ascii_lowercase();
+            lower.contains("thread") || lower.contains("session") || c == "id"
+        })
         .collect())
 }
 
 pub(crate) fn where_in(cols: &[String], ids: &[String]) -> (String, Vec<String>) {
     let marks = vec!["?"; ids.len()].join(",");
-    let sql = cols.iter().map(|c| format!("\"{c}\" in ({marks})")).collect::<Vec<_>>().join(" or ");
+    let sql = cols
+        .iter()
+        .map(|c| format!("{} in ({marks})", quote_ident(c)))
+        .collect::<Vec<_>>()
+        .join(" or ");
     let params: Vec<String> = cols.iter().flat_map(|_| ids.iter().cloned()).collect();
     (sql, params)
 }
 
 fn matching_rows(con: &Connection, table: &str, cols: &[String], ids: &[String]) -> rusqlite::Result<Matches> {
     let mut matches = Matches::default();
-    let columns = cols.iter().map(|col| format!("\"{col}\"")).collect::<Vec<_>>().join(", ");
+    let columns = cols.iter().map(|col| quote_ident(col)).collect::<Vec<_>>().join(", ");
+    let table_sql = quote_ident(table);
     let known: HashSet<&str> = ids.iter().map(String::as_str).collect();
     for chunk in ids.chunks(400) {
         let (sql, params) = where_in(cols, chunk);
-        let mut stmt = con.prepare(&format!("select {columns} from \"{table}\" where {sql}"))?;
+        let mut stmt = con.prepare(&format!("select {columns} from {table_sql} where {sql}"))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
         while let Some(row) = rows.next()? {
             matches.lines += 1;
             for col in 0..cols.len() {
-                if let Ok(id) = row.get_ref(col)?.as_str() {
-                    if known.contains(id) {
-                        matches.ids.insert(id.to_owned());
-                    }
+                if let Ok(id) = row.get_ref(col)?.as_str()
+                    && known.contains(id)
+                {
+                    matches.ids.insert(id.to_owned());
                 }
             }
         }
@@ -344,15 +405,29 @@ pub fn build(roots: &Roots, include_orphans: bool) -> Result<Plan, String> {
     let t3 = t3::load(&roots.t3_db)?;
     let deleted: HashSet<String> = t3.threads.iter().filter(|t| t.deleted).map(|t| t.id.clone()).collect();
     let mut selected = deleted.clone();
-    let mut orphans = 0;
-    for thread in &t3.threads {
-        let child_of_deleted = |parent: &Option<String>| parent.as_ref().is_some_and(|p| deleted.contains(p));
-        if !thread.deleted && (child_of_deleted(&thread.parent) || child_of_deleted(&thread.root)) {
-            orphans += 1;
-            if include_orphans {
-                selected.insert(thread.id.clone());
+    // 沿父子链做不动点扩散，确保没有 root 字段的多层孙会话也能识别为孤儿子会话。
+    let mut orphan_ids: HashSet<String> = HashSet::new();
+    let mut cascade = deleted.clone();
+    loop {
+        let mut added = false;
+        for thread in &t3.threads {
+            if thread.deleted || orphan_ids.contains(&thread.id) {
+                continue;
+            }
+            let under_deleted = |parent: &Option<String>| parent.as_ref().is_some_and(|p| cascade.contains(p));
+            if under_deleted(&thread.parent) || under_deleted(&thread.root) {
+                orphan_ids.insert(thread.id.clone());
+                cascade.insert(thread.id.clone());
+                added = true;
             }
         }
+        if !added {
+            break;
+        }
+    }
+    let orphans = orphan_ids.len();
+    if include_orphans {
+        selected.extend(orphan_ids);
     }
 
     // 原生会话 ID -> 使用它的 T3 会话。被范围之外的未删除会话共用的不能删。
@@ -392,9 +467,17 @@ pub fn build(roots: &Roots, include_orphans: bool) -> Result<Plan, String> {
             ids.entry(agent).or_default().entry(native.native_id.clone()).or_default().insert(native.thread.clone());
         }
     }
-    // 子会话、子线程的查找不能越过这些原生会话。
-    let protected: HashSet<String> =
-        owners.iter().filter(|(_, o)| o.iter().any(|t| !selected.contains(*t))).map(|(id, _)| id.to_string()).collect();
+    // 子会话、子线程的查找不能越过被未删除会话引用或仍在运行的原生会话。
+    let mut protected: HashSet<String> = owners
+        .iter()
+        .filter(|(_, o)| o.iter().any(|t| !selected.contains(*t)))
+        .map(|(id, _)| (*id).to_owned())
+        .collect();
+    for native in &t3.natives {
+        if native.status == "active" {
+            protected.insert(native.native_id.clone());
+        }
+    }
 
     if let Some(map) = ids.get_mut(&Agent::Claude) {
         scan_claude(&roots.claude, map, native_titles.entry(Agent::Claude).or_default(), &mut plan.items);
@@ -404,12 +487,20 @@ pub fn build(roots: &Roots, include_orphans: bool) -> Result<Plan, String> {
             &roots.codex,
             map,
             native_titles.entry(Agent::Codex).or_default(),
+            &protected,
             &mut plan.items,
             &mut plan.notes,
         );
     }
     if let Some(map) = ids.get_mut(&Agent::Pi) {
-        scan_pi(&roots.pi, map, native_titles.entry(Agent::Pi).or_default(), &mut plan.items);
+        scan_pi(
+            &roots.pi,
+            map,
+            native_titles.entry(Agent::Pi).or_default(),
+            &protected,
+            &mut plan.items,
+            &mut plan.notes,
+        );
     }
     if let Some(map) = ids.get_mut(&Agent::Antigravity) {
         scan_antigravity(
@@ -435,9 +526,10 @@ fn claude_title(path: &Path) -> Option<String> {
     for line in BufReader::new(file).split(b'\n') {
         let Ok(line) = line else { break };
         // 只解析可能带标题的行，避免逐行解析体积很大的对话内容。
-        let interesting = ["custom-title", "agent-name", "\"summary\"", "\"type\":\"user\""]
+        let interesting = ["custom-title", "agent-name", "\"summary\""]
             .iter()
-            .any(|needle| contains(&line, needle.as_bytes()));
+            .any(|needle| contains(&line, needle.as_bytes()))
+            || (contains(&line, b"\"type\"") && contains(&line, b"\"user\""));
         if !interesting {
             continue;
         }
@@ -457,10 +549,12 @@ fn claude_title(path: &Path) -> Option<String> {
     custom.or(agent).or(summary).or(user)
 }
 
-fn claude_titles(projects: &Path, ids: &IdMap, titles: &mut BTreeMap<String, String>) {
-    let projects = entries(projects);
+fn claude_titles(project_dirs: &[PathBuf], ids: &IdMap, titles: &mut BTreeMap<String, String>) {
     for id in ids.keys() {
-        let Some(path) = projects.iter().map(|project| project.join(format!("{id}.jsonl"))).find(|path| path.is_file())
+        let Some(path) = project_dirs
+            .iter()
+            .map(|project| project.join(format!("{id}.jsonl")))
+            .find(|path| path.is_file())
         else {
             continue;
         };
@@ -472,11 +566,12 @@ fn claude_titles(projects: &Path, ids: &IdMap, titles: &mut BTreeMap<String, Str
 
 fn scan_claude(root: &Path, ids: &IdMap, titles: &mut BTreeMap<String, String>, items: &mut Vec<Item>) {
     let projects = root.join("projects");
-    claude_titles(&projects, ids, titles);
+    let project_dirs = entries(&projects);
+    claude_titles(&project_dirs, ids, titles);
     // 以会话 ID 命名的目录：里面有子智能体的转录，整个目录一起处理。
     let mut session_dirs: Vec<PathBuf> = Vec::new();
-    for project in entries(&projects) {
-        for dir in entries(&project) {
+    for project in &project_dirs {
+        for dir in entries(project) {
             let id = file_name(&dir);
             if dir.is_dir() && ids.contains_key(&id) {
                 session_dirs.push(dir.clone());
@@ -535,34 +630,48 @@ fn codex_children(state: Option<&Path>) -> HashMap<String, Vec<String>> {
     let Some(state) = state else { return children };
     let Ok(con) = open_immutable(state) else { return children };
     let Ok(tables) = table_names(&con) else { return children };
-    if tables.iter().any(|t| t == "thread_spawn_edges") {
-        if let Ok(edges) = pairs(&con, "select parent_thread_id, child_thread_id from thread_spawn_edges") {
-            for (parent, child) in edges {
-                children.entry(parent).or_default().push(child);
-            }
+    if tables.iter().any(|t| t == "thread_spawn_edges")
+        && let Ok(edges) = pairs(&con, "select parent_thread_id, child_thread_id from thread_spawn_edges")
+    {
+        for (parent, child) in edges {
+            children.entry(parent).or_default().push(child);
         }
     }
-    if let Ok(cols) = column_names(&con, "threads") {
-        if cols.iter().any(|c| c == "source") && cols.iter().any(|c| c == "attached_thread_parent_id") {
-            let query = con.prepare("select id, source, attached_thread_parent_id from threads").and_then(|mut s| {
-                s.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
-                })
-                .map(|rows| rows.flatten().collect::<Vec<_>>())
-            });
-            if let Ok(rows) = query {
-                for (child, source, attached) in rows {
-                    let spawned = source
-                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                        .and_then(|v| v["subagent"]["thread_spawn"]["parent_thread_id"].as_str().map(str::to_owned));
-                    if let Some(parent) = spawned.or(attached) {
-                        children.entry(parent).or_default().push(child);
-                    }
+    if let Ok(cols) = column_names(&con, "threads")
+        && cols.iter().any(|c| c == "source")
+        && cols.iter().any(|c| c == "attached_thread_parent_id")
+    {
+        let query = con.prepare("select id, source, attached_thread_parent_id from threads").and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
+            })
+            .map(|rows| rows.flatten().collect::<Vec<_>>())
+        });
+        if let Ok(rows) = query {
+            for (child, source, attached) in rows {
+                let spawned = source
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v["subagent"]["thread_spawn"]["parent_thread_id"].as_str().map(str::to_owned));
+                if let Some(parent) = spawned.or(attached) {
+                    children.entry(parent).or_default().push(child);
                 }
             }
         }
     }
     children
+}
+
+/// 选择编号最大的 Codex 状态库（例如 `state_10.sqlite` 优先于 `state_9.sqlite`）。
+fn codex_state_db(root: &Path) -> Option<PathBuf> {
+    entries(root)
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            let num = name.strip_prefix("state_")?.strip_suffix(".sqlite")?.parse::<u64>().ok()?;
+            Some((num, path))
+        })
+        .max_by_key(|(num, _)| *num)
+        .map(|(_, path)| path)
 }
 
 /// 从 Codex 的线程表里读出各会话的标题。
@@ -580,20 +689,23 @@ fn codex_titles(state: Option<&Path>, ids: &IdMap, titles: &mut BTreeMap<String,
     if wanted.is_empty() {
         return;
     }
-    let (where_sql, params) = where_in(&["id".to_owned()], &ids.keys().cloned().collect::<Vec<_>>());
-    let columns: Vec<String> = wanted.iter().map(|col| format!("\"{col}\"")).collect();
-    let sql = format!("select id, {} from threads where {where_sql}", columns.join(", "));
-    let Ok(mut stmt) = con.prepare(&sql) else { return };
-    let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |row| {
-        let id: String = row.get(0)?;
-        let values: Vec<Option<String>> = (0..wanted.len()).map(|index| row.get(index + 1)).collect::<Result<_, _>>()?;
-        Ok((id, values))
-    }) else {
-        return;
-    };
-    for (id, values) in rows.flatten() {
-        if let Some(title) = values.iter().flatten().find_map(|text| clip(text, 60)) {
-            titles.insert(id, title);
+    let all_ids: Vec<String> = ids.keys().cloned().collect();
+    let columns: Vec<String> = wanted.iter().map(|col| quote_ident(col)).collect();
+    for chunk in all_ids.chunks(400) {
+        let (where_sql, params) = where_in(&["id".to_owned()], chunk);
+        let sql = format!("select id, {} from threads where {where_sql}", columns.join(", "));
+        let Ok(mut stmt) = con.prepare(&sql) else { continue };
+        let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+            let id: String = row.get(0)?;
+            let values: Vec<Option<String>> = (0..wanted.len()).map(|index| row.get(index + 1)).collect::<Result<_, _>>()?;
+            Ok((id, values))
+        }) else {
+            continue;
+        };
+        for (id, values) in rows.flatten() {
+            if let Some(title) = values.iter().flatten().find_map(|text| clip(text, 60)) {
+                titles.insert(id, title);
+            }
         }
     }
 }
@@ -602,17 +714,18 @@ fn scan_codex(
     root: &Path,
     ids: &mut IdMap,
     titles: &mut BTreeMap<String, String>,
+    protected: &HashSet<String>,
     items: &mut Vec<Item>,
     notes: &mut Vec<String>,
 ) {
-    // 逐层向下找出子线程。
-    let state = entries(root).into_iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("state_") && n.to_string_lossy().ends_with(".sqlite"))).last();
+    // 逐层向下找出子线程，但不越过受保护（仍被使用或仍在运行）的会话。
+    let state = codex_state_db(root);
     codex_titles(state.as_deref(), ids, titles);
     let children = codex_children(state.as_deref());
     let mut frontier: Vec<String> = ids.keys().cloned().collect();
     while let Some(parent) = frontier.pop() {
         for child in children.get(&parent).into_iter().flatten() {
-            if !ids.contains_key(child) {
+            if !ids.contains_key(child) && !protected.contains(child) {
                 ids.insert(child.clone(), ids[&parent].clone());
                 frontier.push(child.clone());
             }
@@ -629,6 +742,7 @@ fn scan_codex(
         });
     }
 
+    let all_ids: Vec<String> = ids.keys().cloned().collect();
     for db in entries(root) {
         if !has_extension(&db, "sqlite") {
             continue;
@@ -653,11 +767,11 @@ fn scan_codex(
             if cols.is_empty() {
                 continue;
             }
-            if let Ok(matches) = matching_rows(&con, &table, &cols, &ids.keys().cloned().collect::<Vec<_>>()) {
-                if matches.lines > 0 {
-                    let action = Action::SqliteRows { table: table.clone(), cols, ids: ids.keys().cloned().collect() };
-                    items.push(Item::counted(Agent::Codex, "sqlite 行", db.clone(), root, action, matches));
-                }
+            if let Ok(matches) = matching_rows(&con, &table, &cols, &all_ids)
+                && matches.lines > 0
+            {
+                let action = Action::SqliteRows { table: table.clone(), cols, ids: all_ids.clone() };
+                items.push(Item::counted(Agent::Codex, "sqlite 行", db.clone(), root, action, matches));
             }
         }
     }
@@ -670,7 +784,7 @@ fn scan_codex(
         if path.is_file() {
             let matches = jsonl_matches(&path, key, ids);
             if matches.lines > 0 {
-                let action = Action::JsonlLines { key, ids: ids.keys().cloned().collect() };
+                let action = Action::JsonlLines { key, ids: all_ids.clone() };
                 items.push(Item::counted(Agent::Codex, kind, path, root, action, matches));
             }
         }
@@ -690,31 +804,64 @@ fn pi_title(path: &Path) -> Option<String> {
             break;
         }
         let Ok(value) = serde_json::from_slice::<Value>(&line) else { continue };
-        if value["type"].as_str() == Some("message") && value["message"]["role"].as_str() == Some("user") {
-            if let Some(title) = message_text(&value, 60) {
-                return Some(title);
-            }
+        if value["type"].as_str() == Some("message")
+            && value["message"]["role"].as_str() == Some("user")
+            && let Some(title) = message_text(&value, 60)
+        {
+            return Some(title);
         }
     }
     None
 }
 
-fn scan_pi(root: &Path, ids: &IdMap, titles: &mut BTreeMap<String, String>, items: &mut Vec<Item>) {
+fn collect_string_values<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::String(s) => out.push(s.as_str()),
+        Value::Array(items) => {
+            for item in items {
+                collect_string_values(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k != "id" {
+                    collect_string_values(v, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_pi(
+    root: &Path,
+    ids: &IdMap,
+    titles: &mut BTreeMap<String, String>,
+    protected: &HashSet<String>,
+    items: &mut Vec<Item>,
+    notes: &mut Vec<String>,
+) {
     // T3 把 Pi 的原生会话记成会话文件的完整路径。
-    let natives: Vec<PathBuf> = ids.keys().map(PathBuf::from).collect();
-    let names: HashSet<String> = natives.iter().map(|p| file_name(p)).collect();
+    let known_paths: HashSet<PathBuf> = ids.keys().map(PathBuf::from).collect();
+    let protected_paths: HashSet<PathBuf> = protected.iter().map(PathBuf::from).collect();
     for id in ids.keys() {
         let path = PathBuf::from(id);
-        if path.is_file() {
-            if let Some(title) = pi_title(&path) {
-                titles.insert(id.clone(), title);
-            }
-            items.push(Item::deleted(Agent::Pi, "会话文件", path, root, vec![id.clone()]));
+        if !path.is_file() {
+            continue;
         }
+        if !path.starts_with(root) {
+            notes.push(format!("跳过 Pi 会话 {}：路径不在数据目录内", path.display()));
+            continue;
+        }
+        if let Some(title) = pi_title(&path) {
+            titles.insert(id.clone(), title);
+        }
+        items.push(Item::deleted(Agent::Pi, "会话文件", path, root, vec![id.clone()]));
     }
-    // 文件头里提到目标会话的其他文件，多半是子会话。Pi 的会话 ID 可能带着路径，
-    // 所以同时用文件名和末尾的 UUID 去匹配。
-    let tokens: Vec<_> = ids.keys()
+    // 文件头（除自身 id 字段外）提到目标会话的其他文件，多半是子会话。
+    // Pi 的会话 ID 可能带着路径，所以同时用文件名和末尾的 UUID 去匹配。
+    let tokens: Vec<_> = ids
+        .keys()
         .filter_map(|id| Path::new(id).file_stem().map(|s| (id, s.to_string_lossy().into_owned())))
         .flat_map(|(id, stem)| {
             let tail: String = stem.chars().rev().take(36).collect::<Vec<_>>().into_iter().rev().collect();
@@ -723,7 +870,11 @@ fn scan_pi(root: &Path, ids: &IdMap, titles: &mut BTreeMap<String, String>, item
         .filter(|(_, token)| token.len() >= 8)
         .collect();
     walk(&root.join("sessions"), 4, &mut |path| {
-        if !has_extension(path, "jsonl") || names.contains(&file_name(path)) {
+        if !has_extension(path, "jsonl")
+            || known_paths.contains(path)
+            || protected_paths.contains(path)
+            || protected.contains(&path.to_string_lossy().into_owned())
+        {
             return;
         }
         let Ok(mut reader) = File::open(path).map(BufReader::new) else { return };
@@ -731,9 +882,21 @@ fn scan_pi(root: &Path, ids: &IdMap, titles: &mut BTreeMap<String, String>, item
         if reader.read_until(b'\n', &mut head).is_err() {
             return;
         }
-        let head = String::from_utf8_lossy(&head);
-        let matched: Vec<_> = tokens.iter().filter(|(_, token)| head.contains(token.as_str()))
-            .map(|(id, _)| (*id).clone()).collect();
+        let Ok(value) = serde_json::from_slice::<Value>(&head) else { return };
+        if let Some(self_id) = value.get("id").and_then(Value::as_str)
+            && protected.contains(self_id)
+        {
+            return;
+        }
+        let mut fields = Vec::new();
+        collect_string_values(&value, &mut fields);
+        let mut seen = HashSet::new();
+        let matched: Vec<_> = tokens
+            .iter()
+            .filter(|(_, token)| fields.iter().any(|field| field.contains(token.as_str())))
+            .filter(|(id, _)| seen.insert((*id).clone()))
+            .map(|(id, _)| (*id).clone())
+            .collect();
         if !matched.is_empty() {
             items.push(Item::deleted(Agent::Pi, "会话文件", path.to_path_buf(), root, matched));
         }
@@ -795,20 +958,22 @@ fn antigravity_titles(con: &Connection, ids: &[String], titles: &mut BTreeMap<St
     if wanted.is_empty() || ids.is_empty() || !cols.iter().any(|col| col == "conversation_id") {
         return;
     }
-    let (where_sql, params) = where_in(&["conversation_id".to_owned()], ids);
-    let columns: Vec<String> = wanted.iter().map(|col| format!("\"{col}\"")).collect();
-    let sql = format!("select conversation_id, {} from conversation_summaries where {where_sql}", columns.join(", "));
-    let Ok(mut stmt) = con.prepare(&sql) else { return };
-    let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |row| {
-        let id: String = row.get(0)?;
-        let values: Vec<Option<String>> = (0..wanted.len()).map(|index| row.get(index + 1)).collect::<Result<_, _>>()?;
-        Ok((id, values))
-    }) else {
-        return;
-    };
-    for (id, values) in rows.flatten() {
-        if let Some(title) = values.iter().flatten().find_map(|text| clip(text, 60)) {
-            titles.entry(id).or_insert(title);
+    let columns: Vec<String> = wanted.iter().map(|col| quote_ident(col)).collect();
+    for chunk in ids.chunks(400) {
+        let (where_sql, params) = where_in(&["conversation_id".to_owned()], chunk);
+        let sql = format!("select conversation_id, {} from conversation_summaries where {where_sql}", columns.join(", "));
+        let Ok(mut stmt) = con.prepare(&sql) else { continue };
+        let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+            let id: String = row.get(0)?;
+            let values: Vec<Option<String>> = (0..wanted.len()).map(|index| row.get(index + 1)).collect::<Result<_, _>>()?;
+            Ok((id, values))
+        }) else {
+            continue;
+        };
+        for (id, values) in rows.flatten() {
+            if let Some(title) = values.iter().flatten().find_map(|text| clip(text, 60)) {
+                titles.entry(id).or_insert(title);
+            }
         }
     }
 }
@@ -910,5 +1075,172 @@ fn scan_antigravity(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_roots(base: &Path) -> Roots {
+        Roots {
+            t3_db: base.join("statev2.sqlite"),
+            claude: base.join("claude"),
+            codex: base.join("codex"),
+            pi: base.join("pi"),
+            antigravity: base.join("antigravity"),
+            antigravity_user: base.join("gemini"),
+        }
+    }
+
+    #[test]
+    fn finds_multi_level_orphans_without_root_field() {
+        fs::create_dir_all("target").unwrap();
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let roots = test_roots(dir.path());
+        let db = Connection::open(&roots.t3_db).unwrap();
+        db.execute_batch(
+            r#"create table orchestration_v2_projection_threads (thread_id, deleted_at, payload_json);
+               create table orchestration_v2_projection_provider_threads (thread_id, provider, driver, status, payload_json);
+               insert into orchestration_v2_projection_threads values
+                   ('a', 'deleted', '{}'),
+                   ('b', null, '{"lineage":{"parentThreadId":"a"}}'),
+                   ('c', null, '{"lineage":{"parentThreadId":"b"}}'),
+                   ('d', null, '{}');
+               insert into orchestration_v2_projection_provider_threads values
+                   ('c', 'claudeAgent', null, 'idle', '{"nativeThreadRef":{"nativeId":"sess-c"}}'),
+                   ('d', 'claudeAgent', null, 'idle', '{"nativeThreadRef":{"nativeId":"sess-d"}}');"#,
+        )
+        .unwrap();
+        drop(db);
+
+        let plan = build(&roots, true).unwrap();
+        assert_eq!(plan.deleted, 1);
+        assert_eq!(plan.orphans, 2);
+        let claude = &plan.native_threads[&Agent::Claude];
+        assert!(claude.contains_key("sess-c"));
+        assert!(!claude.contains_key("sess-d"));
+    }
+
+    #[test]
+    fn codex_children_respects_protected_and_active_threads() {
+        fs::create_dir_all("target").unwrap();
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let roots = test_roots(dir.path());
+        let db = Connection::open(&roots.t3_db).unwrap();
+        db.execute_batch(
+            r#"create table orchestration_v2_projection_threads (thread_id, deleted_at, payload_json);
+               create table orchestration_v2_projection_provider_threads (thread_id, provider, driver, status, payload_json);
+               insert into orchestration_v2_projection_threads values
+                   ('t_del', 'deleted', '{}'),
+                   ('t_keep', null, '{}'),
+                   ('t_act', 'deleted', '{}');
+               insert into orchestration_v2_projection_provider_threads values
+                   ('t_del', 'codex', null, 'idle', '{"nativeThreadRef":{"nativeId":"parent"}}'),
+                   ('t_keep', 'codex', null, 'idle', '{"nativeThreadRef":{"nativeId":"child-shared"}}'),
+                   ('t_act', 'codex', null, 'active', '{"nativeThreadRef":{"nativeId":"child-active"}}');"#,
+        )
+        .unwrap();
+        drop(db);
+
+        fs::create_dir_all(roots.codex.join("sessions")).unwrap();
+        let state = Connection::open(roots.codex.join("state_10.sqlite")).unwrap();
+        state
+            .execute_batch(
+                "create table thread_spawn_edges (parent_thread_id text, child_thread_id text);
+                 insert into thread_spawn_edges values
+                     ('parent', 'child-free'),
+                     ('parent', 'child-shared'),
+                     ('parent', 'child-active');",
+            )
+            .unwrap();
+        drop(state);
+        // 确认数字版本号比较：state_10.sqlite 必须优先于 state_9.sqlite。
+        Connection::open(roots.codex.join("state_9.sqlite")).unwrap();
+        assert_eq!(
+            codex_state_db(&roots.codex).unwrap().file_name().unwrap(),
+            "state_10.sqlite"
+        );
+
+        let plan = build(&roots, true).unwrap();
+        let codex = &plan.native_threads[&Agent::Codex];
+        assert!(codex.contains_key("parent"));
+        assert!(codex.contains_key("child-free"));
+        assert!(!codex.contains_key("child-shared"));
+        assert!(!codex.contains_key("child-active"));
+    }
+
+    #[test]
+    fn open_immutable_handles_special_uri_characters() {
+        fs::create_dir_all("target").unwrap();
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let special = dir.path().join("user #1 %20");
+        fs::create_dir_all(&special).unwrap();
+        let db_path = special.join("test#db.sqlite");
+        let con = Connection::open(&db_path).unwrap();
+        con.execute_batch("create table t (id text); insert into t values ('ok');")
+            .unwrap();
+        drop(con);
+
+        let ro = open_immutable(&db_path).unwrap();
+        let val: String = ro.query_row("select id from t", [], |r| r.get(0)).unwrap();
+        assert_eq!(val, "ok");
+    }
+
+    #[test]
+    fn pi_skips_protected_children_and_paths_outside_root() {
+        fs::create_dir_all("target").unwrap();
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let roots = test_roots(dir.path());
+        let sessions = roots.pi.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let parent = sessions.join("parent-12345678.jsonl");
+        let child_free = sessions.join("child-free.jsonl");
+        let child_protected = sessions.join("child-keep.jsonl");
+        let outside = dir.path().join("outside-12345678.jsonl");
+        fs::write(&parent, "{\"type\":\"session\",\"id\":\"parent-12345678\"}\n").unwrap();
+        fs::write(
+            &child_free,
+            "{\"type\":\"session\",\"id\":\"child-free\",\"parentSession\":\"parent-12345678\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &child_protected,
+            "{\"type\":\"session\",\"id\":\"child-keep\",\"parentSession\":\"parent-12345678\"}\n",
+        )
+        .unwrap();
+        fs::write(&outside, "{\"type\":\"session\",\"id\":\"outside\"}\n").unwrap();
+
+        let db = Connection::open(&roots.t3_db).unwrap();
+        db.execute_batch(
+            r#"create table orchestration_v2_projection_threads (thread_id, deleted_at, payload_json);
+               create table orchestration_v2_projection_provider_threads (thread_id, provider, driver, status, payload_json);"#,
+        )
+        .unwrap();
+        db.execute(
+            "insert into orchestration_v2_projection_threads values ('t_del', 'deleted', '{}'), ('t_out', 'deleted', '{}'), ('t_keep', null, '{}')",
+            [],
+        )
+        .unwrap();
+        for (thread, native) in [
+            ("t_del", parent.to_string_lossy().into_owned()),
+            ("t_out", outside.to_string_lossy().into_owned()),
+            ("t_keep", child_protected.to_string_lossy().into_owned()),
+        ] {
+            let payload = serde_json::json!({"nativeThreadRef": {"nativeId": native}}).to_string();
+            db.execute(
+                "insert into orchestration_v2_projection_provider_threads values (?1, 'pi', null, 'idle', ?2)",
+                rusqlite::params![thread, payload],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let plan = build(&roots, true).unwrap();
+        let paths: HashSet<PathBuf> = plan.items.iter().map(|i| i.path.clone()).collect();
+        assert!(paths.contains(&parent));
+        assert!(paths.contains(&child_free));
+        assert!(!paths.contains(&child_protected));
+        assert!(!paths.contains(&outside));
     }
 }

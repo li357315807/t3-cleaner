@@ -10,7 +10,7 @@ fn varint(data: &[u8], mut i: usize) -> Option<(u64, usize)> {
     loop {
         let byte = *data.get(i)?;
         i += 1;
-        if shift > 63 {
+        if shift > 63 || (shift == 63 && byte > 0x01) {
             return None;
         }
         value |= u64::from(byte & 0x7F) << shift;
@@ -43,7 +43,8 @@ pub fn records(data: &[u8]) -> Option<Vec<(Vec<u8>, String)>> {
         if sub_tag != 0x0A {
             return None;
         }
-        out.push((data[start..end].to_vec(), String::from_utf8_lossy(id).into_owned()));
+        let id = std::str::from_utf8(id).ok()?.to_owned();
+        out.push((data[start..end].to_vec(), id));
         i = end;
     }
     Some(out)
@@ -76,5 +77,10 @@ mod tests {
     fn rejects_unexpected_structure() {
         assert!(records(&[0x12, 0x01, 0x00]).is_none());
         assert!(records(&[0x0A, 0x05, 0x0A]).is_none());
+        // 第 10 个字节超过 1，会溢出 u64。
+        let overflow = [0x0A, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        assert!(records(&overflow).is_none());
+        // 会话 ID 包含非法 UTF-8。
+        assert!(records(&[0x0A, 0x04, 0x0A, 0x02, 0xFF, 0xFE]).is_none());
     }
 }

@@ -98,7 +98,7 @@ pub fn agent(agent: Agent, size: u32, ink: u32) -> Bitmap {
         .or_insert_with(|| decode(source(agent)).expect("嵌入的智能体图标必须是 128 × 128 的 RGBA PNG"))
         .clone();
     if agent == Agent::Codex {
-        for pixel in rgba.chunks_exact_mut(4) {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel[..3].copy_from_slice(&[(ink >> 16) as u8, (ink >> 8) as u8, ink as u8]);
         }
     }

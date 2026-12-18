@@ -19,7 +19,9 @@ WizardStyle=modern
 
 [Files]
 Source: "..\target\x86_64-pc-windows-gnu\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\LICENSE-Tabler.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\LICENSE-agent-icons.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked

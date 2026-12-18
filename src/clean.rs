@@ -46,7 +46,9 @@ fn without_lines(data: &[u8], key: &str, ids: &HashSet<String>) -> Vec<u8> {
             Some(Ok(value)) => {
                 let mut end = stream.byte_offset();
                 // 记录之间的空白跟着被删的记录一起去掉，否则每删一条就留下一个空行。
-                if end < rest.len() && rest[end] == b'\n' {
+                if rest[end..].starts_with(b"\r\n") {
+                    end += 2;
+                } else if end < rest.len() && rest[end] == b'\n' {
                     end += 1;
                 }
                 let hit = value
@@ -113,7 +115,115 @@ fn replace_contents(path: &Path, original: &[u8], updated: &[u8]) -> io::Result<
     Ok(true)
 }
 
-/// 处理一条记录。目标已不存在时返回 Ok(false)。
+fn open_rw(path: &Path) -> Result<Connection, String> {
+    let con = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(tell)?;
+    // 智能体正在运行时数据库可能被锁住，等一会儿再放弃。
+    con.busy_timeout(std::time::Duration::from_secs(5)).map_err(tell)?;
+    Ok(con)
+}
+
+fn reclaim_sqlite_space(con: &Connection) {
+    // 对原本 auto_vacuum = NONE 的现有库，单独设置 incremental 不会生效，需要 VACUUM 才能归还页。
+    let mode: i64 = con
+        .query_row("pragma auto_vacuum", [], |row| row.get(0))
+        .unwrap_or(0);
+    let sql = if mode == 2 {
+        "pragma incremental_vacuum;"
+    } else {
+        "vacuum;"
+    };
+    let _ = con.execute_batch(sql);
+}
+
+fn delete_sqlite_group(items: &[&scan::Item], outcome: &mut Outcome) {
+    let mut valid = Vec::with_capacity(items.len());
+    let mut canonical: Option<PathBuf> = None;
+    for &item in items {
+        match checked_path(item) {
+            Ok(path) => {
+                canonical.get_or_insert(path);
+                valid.push(item);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => outcome.skipped += 1,
+            Err(error) => outcome.failures.push(failure_line(item, error)),
+        }
+    }
+    let (Some(path), false) = (canonical, valid.is_empty()) else {
+        return;
+    };
+    let mut con = match open_rw(&path) {
+        Ok(con) => con,
+        Err(error) => {
+            for item in valid {
+                outcome.failures.push(failure_line(item, &error));
+            }
+            return;
+        }
+    };
+    let tx = match con.transaction() {
+        Ok(tx) => tx,
+        Err(error) => {
+            for item in valid {
+                outcome.failures.push(failure_line(item, &error));
+            }
+            return;
+        }
+    };
+    let mut results = Vec::with_capacity(valid.len());
+    let mut total_removed = 0usize;
+    let mut failed = None;
+    for item in &valid {
+        let scan::Action::SqliteRows { table, cols, ids } = &item.action else {
+            continue;
+        };
+        let table_sql = scan::quote_ident(table);
+        let mut removed = 0usize;
+        for chunk in ids.chunks(400) {
+            let (sql, params) = scan::where_in(cols, chunk);
+            let query = format!("delete from {table_sql} where {sql}");
+            match tx.execute(&query, rusqlite::params_from_iter(params)) {
+                Ok(count) => removed += count,
+                Err(error) => {
+                    failed = Some((*item, error.to_string()));
+                    break;
+                }
+            }
+        }
+        if failed.is_some() {
+            break;
+        }
+        total_removed += removed;
+        results.push(removed != 0);
+    }
+    if let Some((item, error)) = failed {
+        let _ = tx.rollback();
+        outcome.failures.push(failure_line(item, error));
+        return;
+    }
+    if let Err(error) = tx.commit() {
+        for item in valid {
+            outcome.failures.push(failure_line(item, &error));
+        }
+        return;
+    }
+    for removed in results {
+        if removed {
+            outcome.done += 1;
+        } else {
+            outcome.skipped += 1;
+        }
+    }
+    // 删行本身不缩小文件；提交成功后再按当前 auto_vacuum 模式归还空间。
+    if total_removed > 0 {
+        reclaim_sqlite_space(&con);
+    }
+}
+
+fn failure_line(item: &scan::Item, error: impl std::fmt::Display) -> String {
+    format!("{} {}（{}）：{error}", item.agent.name(), item.kind, item.path.display())
+}
+
+/// 处理一条非 SQLite 记录。目标已不存在时返回 Ok(false)。
 fn delete_item(item: &scan::Item) -> Result<bool, String> {
     let path = match checked_path(item) {
         Ok(path) => path,
@@ -144,31 +254,14 @@ fn delete_item(item: &scan::Item) -> Result<bool, String> {
             let kept = without_lines(&data, key, &ids);
             replace_contents(&path, &data, &kept).map_err(tell)
         }
-        scan::Action::SqliteRows { table, cols, ids } => {
-            let mut con = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .map_err(tell)?;
-            // 智能体正在运行时数据库可能被锁住，等一会儿再放弃。
-            con.busy_timeout(std::time::Duration::from_secs(5))
-                .map_err(tell)?;
-            let tx = con.transaction().map_err(tell)?;
-            let table = table.replace('"', "\"\"");
-            let mut removed = 0;
-            for chunk in ids.chunks(400) {
-                let (sql, params) = scan::where_in(cols, chunk);
-                let query = format!("delete from \"{table}\" where {sql}");
-                removed += tx
-                    .execute(&query, rusqlite::params_from_iter(params))
-                    .map_err(tell)?;
+        scan::Action::SqliteRows { .. } => {
+            let mut single = Outcome::default();
+            delete_sqlite_group(&[item], &mut single);
+            if let Some(error) = single.failures.into_iter().next() {
+                Err(error)
+            } else {
+                Ok(single.done > 0)
             }
-            tx.commit().map_err(tell)?;
-            // 删行本身不缩小文件。开启增量清理后，把腾出的页归还操作系统，
-            // 否则界面上「预计释放」的空间并不会真正释放。
-            if removed > 0 {
-                let _ = con.execute_batch(
-                    "pragma auto_vacuum = incremental; pragma incremental_vacuum;",
-                );
-            }
-            Ok(removed != 0)
         }
         scan::Action::Jetbox { ids } => {
             let data = fs::read(&path).map_err(tell)?;
@@ -258,19 +351,29 @@ fn same_action(confirmed: &scan::Action, fresh: &scan::Action) -> bool {
     }
 }
 
-/// 按清单永久删除，并记录每项结果。
+/// 按清单永久删除，并记录每项结果。同一 SQLite 库的多张表会合并到一个事务中处理。
 pub fn run(items: &[scan::Item]) -> Outcome {
     let mut outcome = Outcome::default();
+    let mut sqlite_order: Vec<PathBuf> = Vec::new();
+    let mut sqlite_groups: HashMap<PathBuf, Vec<&scan::Item>> = HashMap::new();
     for item in items {
+        if matches!(item.action, scan::Action::SqliteRows { .. }) {
+            let key = item.path.clone();
+            if !sqlite_groups.contains_key(&key) {
+                sqlite_order.push(key.clone());
+            }
+            sqlite_groups.entry(key).or_default().push(item);
+            continue;
+        }
         match delete_item(item) {
             Ok(true) => outcome.done += 1,
             Ok(false) => outcome.skipped += 1,
-            Err(error) => outcome.failures.push(format!(
-                "{} {}（{}）：{error}",
-                item.agent.name(),
-                item.kind,
-                item.path.display()
-            )),
+            Err(error) => outcome.failures.push(failure_line(item, error)),
+        }
+    }
+    for key in sqlite_order {
+        if let Some(group) = sqlite_groups.get(&key) {
+            delete_sqlite_group(group, &mut outcome);
         }
     }
     outcome
@@ -279,15 +382,6 @@ pub fn run(items: &[scan::Item]) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 生成一个临时目录（测试时的工作目录是项目根目录，所以放在 target 下）；测试结束后删除。
-    fn sandbox(name: &str) -> PathBuf {
-        let dir =
-            Path::new("target").join(format!("t3-cleaner-test-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn recheck_preserves_changed_shared_file_and_ignores_new_items() {
@@ -375,12 +469,85 @@ mod tests {
         // 一条记录被格式化成多行时，也要整条删除，不能只删掉第一行。
         let pretty = b"{\n  \"id\": \"a\",\n  \"note\": \"x\"\n}\n{\"id\":\"b\"}\n";
         assert_eq!(without_lines(pretty, "id", &ids), b"{\"id\":\"b\"}\n");
+        // CRLF 行尾删除后不残留多余空行。
+        let crlf = b"{\"id\":\"a\"}\r\n{\"id\":\"b\"}\r\n";
+        assert_eq!(without_lines(crlf, "id", &ids), b"{\"id\":\"b\"}\r\n");
+    }
+
+    #[test]
+    fn deletes_multiple_sqlite_tables_in_one_transaction() {
+        fs::create_dir_all("target").unwrap();
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let root = dir.path().join("codex");
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("state_1.sqlite");
+        let con = Connection::open(&db_path).unwrap();
+        con.execute_batch(
+            "create table threads (id text, note text);
+             create table logs (thread_id text, msg text);
+             insert into threads values ('gone', 'x'), ('keep', 'y');
+             insert into logs values ('gone', 'a'), ('keep', 'b');",
+        )
+        .unwrap();
+        drop(con);
+
+        let items = vec![
+            scan::Item {
+                agent: scan::Agent::Codex,
+                kind: "sqlite 行",
+                path: db_path.clone(),
+                root: root.clone(),
+                action: scan::Action::SqliteRows {
+                    table: "threads".to_owned(),
+                    cols: vec!["id".to_owned()],
+                    ids: vec!["gone".to_owned()],
+                },
+                native_ids: vec!["gone".to_owned()],
+                size: 0,
+                lines: 1,
+            },
+            scan::Item {
+                agent: scan::Agent::Codex,
+                kind: "sqlite 行",
+                path: db_path.clone(),
+                root,
+                action: scan::Action::SqliteRows {
+                    table: "logs".to_owned(),
+                    cols: vec!["thread_id".to_owned()],
+                    ids: vec!["gone".to_owned()],
+                },
+                native_ids: vec!["gone".to_owned()],
+                size: 0,
+                lines: 1,
+            },
+        ];
+        let outcome = run(&items);
+        assert_eq!((outcome.done, outcome.skipped, outcome.failures.len()), (2, 0, 0));
+
+        let con = Connection::open(&db_path).unwrap();
+        let threads: Vec<String> = con
+            .prepare("select id from threads")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let logs: Vec<String> = con
+            .prepare("select thread_id from logs")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(threads, vec!["keep"]);
+        assert_eq!(logs, vec!["keep"]);
     }
 
     #[test]
     fn permanently_deletes_and_preserves_other_records() {
-        let dir = sandbox("clean");
-        let root = dir.join("claude");
+        fs::create_dir_all("target").unwrap();
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let root = dir.path().join("claude");
         let session = root.join("session-env/abc").join("state.txt");
         fs::create_dir_all(session.parent().unwrap()).unwrap();
         fs::write(&session, "x").unwrap();
@@ -424,6 +591,5 @@ mod tests {
         );
         let retry = run(&items);
         assert_eq!((retry.done, retry.skipped, retry.failures.len()), (0, 2, 0));
-        let _ = fs::remove_dir_all(&dir);
     }
 }

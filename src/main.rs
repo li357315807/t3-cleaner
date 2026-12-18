@@ -48,6 +48,19 @@ enum GroupMode {
     Kind,
 }
 
+/// 概览页的衍生缓存，只在扫描结果或筛选/勾选/分组变化时重算。
+#[derive(Default)]
+struct OverviewCache {
+    group_mode: Option<GroupMode>,
+    agent_filter: Option<Option<Agent>>,
+    pending_items: Vec<Item>,
+    sessions: Vec<SessionEntry>,
+    rows: Vec<RowGroup>,
+    total: usize,
+    size: u64,
+    agents: usize,
+}
+
 /// 界面的状态。
 struct Cleaner {
     roots: scan::Roots,
@@ -79,6 +92,8 @@ struct Cleaner {
     /// 启动后已经绘制的帧数，用来在开头几帧多绘制几次。
     frames: u32,
     clean_failures: Vec<String>,
+    cache_dirty: bool,
+    cache: OverviewCache,
 }
 
 impl Cleaner {
@@ -115,7 +130,49 @@ impl Cleaner {
             clean_rx: None,
             frames: 0,
             clean_failures: Vec::new(),
+            cache_dirty: true,
+            cache: OverviewCache::default(),
         }
+    }
+
+    fn ensure_cache(&mut self) {
+        let mode_changed = self.cache.group_mode != Some(self.group_mode);
+        let filter_changed = self.cache.agent_filter != Some(self.agent_filter);
+        if !self.cache_dirty && !mode_changed && !filter_changed {
+            return;
+        }
+        let pending_items = self.pending();
+        let (sessions, rows, total) = match &self.plan {
+            Some(plan) => {
+                let total = plan
+                    .items
+                    .iter()
+                    .filter(|item| self.agent_filter.is_none_or(|agent| agent == item.agent))
+                    .count();
+                (
+                    session_preview(plan, &pending_items),
+                    row_groups(plan, self.group_mode, self.agent_filter),
+                    total,
+                )
+            }
+            None => (Vec::new(), Vec::new(), 0),
+        };
+        let size: u64 = pending_items.iter().map(|item| item.size).sum();
+        let mut agent_set = HashSet::new();
+        for item in &pending_items {
+            agent_set.insert(item.agent);
+        }
+        self.cache = OverviewCache {
+            group_mode: Some(self.group_mode),
+            agent_filter: Some(self.agent_filter),
+            pending_items,
+            sessions,
+            rows,
+            total,
+            size,
+            agents: agent_set.len(),
+        };
+        self.cache_dirty = false;
     }
 
     /// 是否正在后台清理。
@@ -165,6 +222,7 @@ impl Cleaner {
         match self.scan_result.take() {
             Some(Ok(plan)) => {
                 self.plan = Some(plan);
+                self.cache_dirty = true;
                 self.error = None;
                 self.scanned = chrono::Local::now().format("%H:%M").to_string();
             }
@@ -209,11 +267,12 @@ impl Cleaner {
         }
     }
 
-    /// 在当前线程扫描，命令行模式使用。
+    /// 在当前线程扫描，快照和测试使用。
     fn rescan(&mut self) {
         match scan::build(&self.roots, self.include_orphans) {
             Ok(plan) => {
                 self.plan = Some(plan);
+                self.cache_dirty = true;
                 self.error = None;
                 self.scanned = chrono::Local::now().format("%H:%M").to_string();
             }
@@ -550,7 +609,12 @@ fn draw_sidebar(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, accent: Color
     ui.column().w(220).h_fill().bg(theme.surface).p(16).gap(2).children(|ui| {
         ui.sidebar_label("智能体");
         let total = app.pending_all();
-        if agent_row(ui, theme, accent, None, "全部", total, app.scanning, app.agent_filter.is_none()) {
+        if agent_row(
+            ui,
+            theme,
+            accent,
+            AgentRow { agent: None, name: "全部", count: total, scanning: app.scanning, selected: app.agent_filter.is_none() },
+        ) {
             app.agent_filter = None;
             // 在设置页点智能体，回到清理列表。
             app.page = Page::Overview;
@@ -558,7 +622,12 @@ fn draw_sidebar(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, accent: Color
         for agent in [Agent::Claude, Agent::Codex, Agent::Pi, Agent::Antigravity] {
             let selected = app.agent_filter == Some(agent);
             let count = app.pending_for(agent);
-            if agent_row(ui, theme, accent, Some(agent), agent.name(), count, app.scanning, selected) {
+            if agent_row(
+                ui,
+                theme,
+                accent,
+                AgentRow { agent: Some(agent), name: agent.name(), count, scanning: app.scanning, selected },
+            ) {
                 app.agent_filter = if selected { None } else { Some(agent) };
                 app.page = Page::Overview;
             }
@@ -573,18 +642,17 @@ fn draw_sidebar(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, accent: Color
     });
 }
 
-/// 智能体筛选的一行。返回是否被点击。
-fn agent_row(
-    ui: &mut Ui<'_>,
-    theme: &Theme,
-    accent: Color,
+struct AgentRow<'a> {
     agent: Option<Agent>,
-    name: &str,
+    name: &'a str,
     count: usize,
     scanning: bool,
     selected: bool,
-) -> bool {
-    let fg = if selected { accent } else { theme.foreground };
+}
+
+/// 智能体筛选的一行。返回是否被点击。
+fn agent_row(ui: &mut Ui<'_>, theme: &Theme, accent: Color, row: AgentRow<'_>) -> bool {
+    let fg = if row.selected { accent } else { theme.foreground };
     let (_, response) = ui
         .row()
         .w_fill()
@@ -593,17 +661,17 @@ fn agent_row(
         .gap(8)
         .items_center()
         .rounded(6)
-        .when(selected, |row| row.bg(accent.alpha(0.10)))
-        .hover(|row| row.bg(theme.muted))
+        .when(row.selected, |style| style.bg(accent.alpha(0.10)))
+        .hover(|style| style.bg(theme.muted))
         .children_with_response(|ui| {
-            if let Some(agent) = agent {
+            if let Some(agent) = row.agent {
                 agent_icon(ui, agent);
             } else {
                 ui.icon(IconName::Layers).size(AGENT_ICON).text_color(accent);
             }
-            ui.text(name).text_sm().font_medium().text_color(fg);
+            ui.text(row.name).text_sm().font_medium().text_color(fg);
             ui.spacer();
-            let count_text = if scanning { "…".to_string() } else { format!("{count} 项") };
+            let count_text = if row.scanning { "…".to_string() } else { format!("{} 项", row.count) };
             ui.text(count_text).text_sm().mono().muted();
         });
     response.clicked()
@@ -617,33 +685,14 @@ fn overview(
     accent: Color,
     rescan: &mut bool,
 ) {
-    let pending_items = app.pending();
-    let pending = pending_items.len();
-    let sessions = app.plan.as_ref().map(|plan| session_preview(plan, &pending_items)).unwrap_or_default();
+    app.ensure_cache();
+    let pending = app.cache.pending_items.len();
     let all_items = app.plan.as_ref().map(|plan| plan.items.len()).unwrap_or(0);
-    let total = app
-        .plan
-        .as_ref()
-        .map(|plan| {
-            plan.items
-                .iter()
-                .filter(|item| app.agent_filter.is_none_or(|agent| agent == item.agent))
-                .count()
-        })
-        .unwrap_or(0);
-    let size: u64 = pending_items.iter().map(|item| item.size).sum();
-    let agents = {
-        let mut set = HashSet::new();
-        for item in &pending_items {
-            set.insert(item.agent);
-        }
-        set.len()
-    };
-    let rows = match &app.plan {
-        Some(plan) => row_groups(plan, app.group_mode, app.agent_filter),
-        None => Vec::new(),
-    };
-    let groups_len = rows.len();
+    let total = app.cache.total;
+    let size = app.cache.size;
+    let agents = app.cache.agents;
+    let sessions_len = app.cache.sessions.len();
+    let groups_len = app.cache.rows.len();
     let (deleted, orphans, with_orphans, unsupported) = match &app.plan {
         Some(plan) => (plan.deleted, plan.orphans, plan.with_orphans, plan.unsupported),
         None => (0, 0, false, 0),
@@ -655,7 +704,7 @@ fn overview(
     let busy = scanning || cleaning;
     let pending_text = if ready { format!("{pending}") } else { "—".to_string() };
     let size_text = if ready { fmt_size(size) } else { "—".to_string() };
-    let sessions_text = if ready { sessions.len().to_string() } else { "—".to_string() };
+    let sessions_text = if ready { sessions_len.to_string() } else { "—".to_string() };
     let groups_note =
         if ready { format!("跨 {agents} 个智能体 · {groups_len} 个分组") } else { "正在扫描本机目录…".to_string() };
     let size_note = if ready { "永久删除后可释放的空间" } else { "正在统计可释放的空间…" };
@@ -745,31 +794,37 @@ fn overview(
                     ui,
                     theme,
                     accent,
-                    IconName::Eraser,
-                    "待清理记录",
-                    &pending_text,
-                    "项",
-                    &groups_note,
+                    StatCard {
+                        icon: IconName::Eraser,
+                        label: "待清理记录",
+                        value: &pending_text,
+                        unit: "项",
+                        note: &groups_note,
+                    },
                 );
                 stat_card(
                     ui,
                     theme,
                     accent,
-                    IconName::HardDrive,
-                    "预计释放",
-                    &size_text,
-                    "",
-                    size_note,
+                    StatCard {
+                        icon: IconName::HardDrive,
+                        label: "预计释放",
+                        value: &size_text,
+                        unit: "",
+                        note: size_note,
+                    },
                 );
                 stat_card(
                     ui,
                     theme,
                     accent,
-                    IconName::MessageSquare,
-                    "涉及会话",
-                    &sessions_text,
-                    "个",
-                    sessions_note,
+                    StatCard {
+                        icon: IconName::MessageSquare,
+                        label: "涉及会话",
+                        value: &sessions_text,
+                        unit: "个",
+                        note: sessions_note,
+                    },
                 );
             });
 
@@ -785,10 +840,10 @@ fn overview(
                 {
                     ui.open_dialog("session-preview");
                 }
-                let all_open = !rows.is_empty() && rows.iter().all(|row| app.expanded.contains(&row.key));
-                if ui.button(if all_open { "全部收起" } else { "全部展开" }).link().small().clicked() {
+                let all_open = !app.cache.rows.is_empty() && app.cache.rows.iter().all(|row| app.expanded.contains(&row.key));
+                if ui.button(if all_open { "全部收起" } else { "全部展开" }).link().small().disabled(!ready || busy).clicked() {
                     // 只动当前列表里的分组，别的筛选条件下展开的分组保持原样。
-                    for row in &rows {
+                    for row in &app.cache.rows {
                         if all_open {
                             app.expanded.remove(&row.key);
                         } else {
@@ -798,13 +853,13 @@ fn overview(
                 }
             });
 
-            ui.dialog("session-preview").title(format!("会话标题 · {} 个", sessions.len())).children(|ui| {
-                if sessions.is_empty() {
+            ui.dialog("session-preview").title(format!("会话标题 · {sessions_len} 个")).children(|ui| {
+                if app.cache.sessions.is_empty() {
                     ui.text("当前没有选中的会话").text_sm().muted();
                 } else {
                     ui.scroll().w_fill().max_h(320).children(|ui| {
                         ui.column().w_fill().children(|ui| {
-                            for (index, session) in sessions.iter().enumerate() {
+                            for (index, session) in app.cache.sessions.iter().enumerate() {
                                 if index > 0 {
                                     ui.separator();
                                 }
@@ -836,6 +891,7 @@ fn overview(
 
             // 分组列表。重新扫描时保留旧内容并压暗，第一次扫描显示骨架。
             let list_opacity = if busy && ready { 0.65 } else { 1.0 };
+            let rows_empty = app.cache.rows.is_empty();
             ui.container(Style::column().w_fill().bg(theme.surface).rounded(12).border(1, theme.border))
                 .opacity(list_opacity)
                 .disabled(busy)
@@ -860,17 +916,53 @@ fn overview(
                                 ui.empty("没有扫描结果");
                             });
                         }
-                    } else if rows.is_empty() {
+                    } else if rows_empty {
                         ui.column().w_fill().p(28).children(|ui| {
                             ui.empty("没有需要清理的记录");
                         });
                     }
                     if ready {
-                        for (index, row) in rows.iter().enumerate() {
+                        let row_count = app.cache.rows.len();
+                        let mut toggled: Vec<((Agent, &'static str), bool)> = Vec::new();
+                        let mut expanded_toggles: Vec<(String, bool)> = Vec::new();
+                        for index in 0..row_count {
                             if index > 0 {
                                 ui.separator();
                             }
-                            group_row(ui, app, theme, row);
+                            let row = &app.cache.rows[index];
+                            let (row_toggle, row_expand) = group_row(
+                                ui,
+                                theme,
+                                app.group_mode == GroupMode::Kind,
+                                &app.excluded,
+                                &app.expanded,
+                                row,
+                            );
+                            if let Some(on) = row_toggle {
+                                for member in &row.members {
+                                    toggled.push((*member, on));
+                                }
+                            }
+                            if let Some(open) = row_expand {
+                                expanded_toggles.push((row.key.clone(), open));
+                            }
+                        }
+                        if !toggled.is_empty() {
+                            for (member, on) in toggled {
+                                if on {
+                                    app.excluded.remove(&member);
+                                } else {
+                                    app.excluded.insert(member);
+                                }
+                            }
+                            app.cache_dirty = true;
+                        }
+                        for (key, open) in expanded_toggles {
+                            if open {
+                                app.expanded.insert(key);
+                            } else {
+                                app.expanded.remove(&key);
+                            }
                         }
                     }
                 });
@@ -878,6 +970,11 @@ fn overview(
             if let Some(plan) = &app.plan {
                 for note in plan.notes.iter().take(12) {
                     ui.text(note.as_str()).text_sm().muted();
+                }
+                if plan.notes.len() > 12 {
+                    ui.text(format!("还有 {} 条提示未显示。", plan.notes.len() - 12))
+                        .text_sm()
+                        .muted();
                 }
             }
 
@@ -898,40 +995,46 @@ fn overview(
     });
 }
 
-/// 一张统计卡。
-fn stat_card(
-    ui: &mut Ui<'_>,
-    theme: &Theme,
-    accent: Color,
+struct StatCard<'a> {
     icon: IconName,
-    label: &str,
-    value: &str,
-    unit: &str,
-    note: &str,
-) {
+    label: &'a str,
+    value: &'a str,
+    unit: &'a str,
+    note: &'a str,
+}
+
+/// 一张统计卡。
+fn stat_card(ui: &mut Ui<'_>, theme: &Theme, accent: Color, card: StatCard<'_>) {
     ui.column().w_fill().min_h(104).p(16).gap(5).bg(theme.surface).rounded(12).border(1, theme.border).children(
         |ui| {
             ui.row().gap(6).items_center().children(|ui| {
-                ui.icon(icon).size(15).text_color(accent);
-                ui.text(label).text_sm().muted().font_medium();
+                ui.icon(card.icon).size(15).text_color(accent);
+                ui.text(card.label).text_sm().muted().font_medium();
             });
             ui.row().gap(6).items_baseline().children(|ui| {
-                ui.text(value).text_size(26).font_semibold().mono();
-                if !unit.is_empty() {
-                    ui.text(unit).text_sm().muted();
+                ui.text(card.value).text_size(26).font_semibold().mono();
+                if !card.unit.is_empty() {
+                    ui.text(card.unit).text_sm().muted();
                 }
             });
-            ui.text(note).text_sm().muted().truncate();
+            ui.text(card.note).text_sm().muted().truncate();
         },
     );
 }
 
-/// 分组列表中的一行，以及展开后的明细。
-fn group_row(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, row: &RowGroup) {
-    let mut on = row.members.iter().any(|member| !app.excluded.contains(member));
-    let mut open = app.expanded.contains(&row.key);
+/// 分组列表中的一行，以及展开后的明细。返回 `(勾选变化, 展开变化)`。
+fn group_row(
+    ui: &mut Ui<'_>,
+    theme: &Theme,
+    kind_mode: bool,
+    excluded: &HashSet<(Agent, &'static str)>,
+    expanded: &HashSet<String>,
+    row: &RowGroup,
+) -> (Option<bool>, Option<bool>) {
+    let mut on = row.members.iter().any(|member| !excluded.contains(member));
+    let mut open = expanded.contains(&row.key);
+    let was_open = open;
     let mut toggle = false;
-    let kind_mode = app.group_mode == GroupMode::Kind;
 
     let title = if kind_mode { row.title.clone() } else { format!("{} · {}", row.title, row.note) };
     let summary = if kind_mode {
@@ -1000,22 +1103,7 @@ fn group_row(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, row: &RowGroup) 
         }
     });
 
-    if toggle {
-        for member in &row.members {
-            if on {
-                app.excluded.remove(member);
-            } else {
-                app.excluded.insert(*member);
-            }
-        }
-    }
-    if open != app.expanded.contains(&row.key) {
-        if open {
-            app.expanded.insert(row.key.clone());
-        } else {
-            app.expanded.remove(&row.key);
-        }
-    }
+    (toggle.then_some(on), (open != was_open).then_some(open))
 }
 
 /// 设置页：扫描范围与行为。
@@ -1043,7 +1131,7 @@ fn draw_settings(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, accent: Colo
                 for (label, path) in roots {
                     ui.separator();
                     ui.row().w_fill().px(16).py(11).gap(16).items_center().children(|ui| {
-                        ui.text(label).text_sm().font_medium().w(110);
+                        ui.text(label).text_sm().font_medium().w(168);
                         let text = path_text(&path);
                         ui.text(text.as_str()).text_sm().mono().muted().truncate().w_fill().tooltip(text.as_str());
                     });
@@ -1071,7 +1159,7 @@ fn draw_settings(ui: &mut Ui<'_>, app: &mut Cleaner, theme: &Theme, accent: Colo
                 ui.row().w_fill().p(16).items_center().children(|ui| {
                     ui.text("T3 会话清理").font_semibold();
                     ui.spacer();
-                    ui.text("版本 0.1.5").text_sm().muted();
+                    ui.text(concat!("版本 ", env!("CARGO_PKG_VERSION"))).text_sm().muted();
                 });
             });
         });
@@ -1096,7 +1184,7 @@ fn draw_status_bar(ui: &mut Ui<'_>, app: &Cleaner, theme: &Theme) {
         };
         ui.text(scanned).text_sm().muted();
         ui.spacer();
-        ui.text("v0.1.5").text_sm().muted();
+        ui.text(concat!("v", env!("CARGO_PKG_VERSION"))).text_sm().muted();
     });
 }
 
@@ -1243,18 +1331,26 @@ fn main() -> Result<(), cpui::Error> {
             eprintln!("--clean 会永久删除记录，需要同时加 --yes。可以先用 --list 查看删除范围。");
             std::process::exit(2);
         }
-        let cleaner = Cleaner::new(roots, include_orphans);
-        if let Some(error) = &cleaner.error {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-        let items = cleaner.pending();
-        if items.is_empty() {
+        let plan = match scan::build(&roots, include_orphans) {
+            Ok(plan) => plan,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        };
+        if plan.items.is_empty() {
             println!("没有需要清理的记录。");
             return Ok(());
         }
-        let clean::Outcome { done, skipped, failures, .. } = clean::run(&items);
-        println!("处理 {} 项：删除 {done} 项，已不存在 {skipped} 项，失败 {} 项。", items.len(), failures.len());
+        let total = plan.items.len();
+        let clean::Outcome { done, skipped, changed, failures } =
+            clean::run_rechecked(&roots, include_orphans, plan.items);
+        let mut msg = format!("处理 {total} 项：删除 {done} 项，已不存在 {skipped} 项");
+        if changed > 0 {
+            msg.push_str(&format!("，复检后跳过 {changed} 项"));
+        }
+        msg.push_str(&format!("，失败 {} 项。", failures.len()));
+        println!("{msg}");
         for failure in &failures {
             println!("失败：{failure}");
         }
